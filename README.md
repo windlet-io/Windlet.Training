@@ -1,0 +1,23 @@
+# Windlet.Training
+
+The images Windlet's Playground offers as its examples, taken from couch with only what they need.
+
+| image | what it runs | Playground |
+|---|---|---|
+| `gpt` (`Dockerfile`) | `train.py`: trains a small character-level GPT from random weights on a text, Shakespeare to start, with a linear warm-up and cosine decay, and keeps the checkpoint of its lowest validation loss | Train a small GPT from scratch |
+| `gpt-serve` (`serve/Dockerfile`) | `serve/server.py`: loads that checkpoint and answers OpenAI-shaped chat completions, see `serve/README.md` | Models, to talk to a trained checkpoint |
+| `planted-bugs` (`planted_bugs/Dockerfile`) | `planted_bugs/train.py`: LoRA fine-tune of Qwen2.5-Coder-1.5B-Instruct to name a planted bug's line, see `planted_bugs/README.md` | Fine-tune a model to find a planted bug |
+
+The three share `model.py`, `tokeniser.py`, `generate.py`, `optimiser.py` and `train.py`. The server reads the checkpoint `train.py` writes, so both are released under one version.
+
+```
+uv sync
+uv run pytest
+curl -o shakespeare.txt https://raw.githubusercontent.com/karpathy/char-rnn/6f9487a6fe5b420b7ca9afb0d7c078e37c1d1b4e/data/tinyshakespeare/input.txt
+uv run python train.py --input-data-path shakespeare.txt --output-dir runs --max-steps 5000
+uv run python generate.py runs/<run>/checkpoint.pt --prompt "ROMEO:"
+```
+
+## Release
+
+Bump `VERSION`, commit, then `scripts/release.sh`: it builds and pushes the three images to Windlet's registry, `registry.windlet.io/playground/<image>:<version>`, and tags the commit `v<version>`. Only an administrator pushes there: first `docker login registry.windlet.io --username platform-001 --password-stdin`, your agent's admin key piped in from where it is saved. Windlet's `stacks.json` then pins each image by the digest the push prints. The registry deletes untagged images every Sunday, so each release keeps its own version tag.

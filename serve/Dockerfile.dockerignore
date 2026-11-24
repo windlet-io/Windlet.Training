@@ -1,0 +1,9 @@
+.git
+.venv
+**/__pycache__
+runs
+*.pt
+*.gguf
+*.safetensors
+**/*_test.py
+planted_bugs

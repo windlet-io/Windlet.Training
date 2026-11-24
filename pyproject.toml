@@ -1,0 +1,30 @@
+[project]
+name = "windlet-training"
+version = "0.0.0"
+description = "The training and serving images Windlet's Playground runs as its examples"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "numpy>=2.5.3",
+    "torch>=2.14.1",
+    "transformers>=5.22.1",
+]
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.14"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+serve = [
+    "numpy>=2.5.3",
+    "torch>=2.14.1",
+]
+plant = [
+    "tree-sitter>=0.25,<0.26",
+    "tree-sitter-c-sharp>=0.23.5",
+    "tree-sitter-typescript>=0.23.2",
+]
