@@ -169,7 +169,7 @@ def train(
         skip_evaluation = last["evaluated"]
         best = last_path.parent / "checkpoint.pt"
         if best.exists():
-            shutil.copy(best, directory / "checkpoint.pt")
+            shutil.copyfile(best, directory / "checkpoint.pt")
             lowest_validation_average = last["best_validation"]
         torch.set_rng_state(last["rng"]["cpu"].cpu())
         if torch.cuda.is_available():

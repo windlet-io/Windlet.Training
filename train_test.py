@@ -264,6 +264,16 @@ def test_a_resume_with_no_best_checkpoint_beside_it_writes_one_at_its_first_eval
     assert torch.load(next((tmp_path / "second").glob("*/checkpoint.pt")), weights_only=True)["step"] == 4
 
 
+def test_a_resume_from_a_read_only_output_can_replace_the_best_checkpoint_it_carried(tmp_path):
+    torch.manual_seed(0)
+    train(config=small_config(), max_steps=4, eval_interval=1, device="cpu", output_dir=tmp_path / "first")
+    last_path = next((tmp_path / "first").glob("*/last.pt"))
+    torch.save({**torch.load(last_path, weights_only=True), "best_validation": float("inf")}, last_path)
+    next((tmp_path / "first").glob("*/checkpoint.pt")).chmod(0o444)
+    train(max_steps=5, eval_interval=1, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
+    assert torch.load(next((tmp_path / "second").glob("*/checkpoint.pt")), weights_only=True)["step"] == 4
+
+
 def test_a_write_cut_off_leaves_the_last_point_it_had(tmp_path, monkeypatch):
     import train as module
 
