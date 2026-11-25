@@ -2,6 +2,7 @@ import inspect
 import json
 import math
 from functools import partial
+from pathlib import Path
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ import torch
 from generate import load_model
 from model import GPT, ModelConfig, cross_entropy
 from tokeniser import Tokeniser
+from optimiser import AdamW
 from train import get_batch, get_learning_rate, load_data, save_checkpoint, train
 
 WARM_UP_STEPS = 10
@@ -244,10 +246,58 @@ def test_a_resumed_run_keeps_the_best_checkpoint_it_started_from_until_it_does_b
     train(config=small_config(), max_steps=4, eval_interval=1, device="cpu", output_dir=tmp_path / "first")
     best = torch.load(next((tmp_path / "first").glob("*/checkpoint.pt")), weights_only=True)
     last = torch.load(next((tmp_path / "first").glob("*/last.pt")), weights_only=True)
-    train(max_steps=5, eval_interval=10, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
+    last_path = next((tmp_path / "first").glob("*/last.pt"))
+    torch.save({**last, "best_validation": -1.0}, last_path)
+    train(max_steps=7, eval_interval=1, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
     kept = torch.load(next((tmp_path / "second").glob("*/checkpoint.pt")), weights_only=True)
     assert kept["step"] == best["step"]
     assert last["best_validation"] < float("inf")
+
+
+def test_a_resume_with_no_best_checkpoint_beside_it_writes_one_at_its_first_evaluation(tmp_path):
+    torch.manual_seed(0)
+    train(config=small_config(), max_steps=4, eval_interval=1, device="cpu", output_dir=tmp_path / "first")
+    next((tmp_path / "first").glob("*/checkpoint.pt")).unlink()
+    last_path = next((tmp_path / "first").glob("*/last.pt"))
+    torch.save({**torch.load(last_path, weights_only=True), "best_validation": -1.0}, last_path)
+    train(max_steps=5, eval_interval=1, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
+    assert torch.load(next((tmp_path / "second").glob("*/checkpoint.pt")), weights_only=True)["step"] == 4
+
+
+def test_a_write_cut_off_leaves_the_last_point_it_had(tmp_path, monkeypatch):
+    import train as module
+
+    torch.manual_seed(0)
+    train(config=small_config(), max_steps=2, eval_interval=1, device="cpu", output_dir=tmp_path)
+    last_path = next(tmp_path.glob("*/last.pt"))
+
+    def cut_off(obj, path):
+        Path(path).write_bytes(b"PK")
+        raise SystemExit("deadline")
+
+    monkeypatch.setattr(module.torch, "save", cut_off)
+    model = GPT(small_config())
+    with pytest.raises(SystemExit, match="deadline"):
+        module.save_last(last_path.parent, model, AdamW(model.parameters()), small_config(), Tokeniser("ab"), next_step=9, evaluated=True, best_validation=1.0)
+    monkeypatch.undo()
+    assert torch.load(last_path, weights_only=True)["next_step"] == 2
+
+
+def test_a_resume_on_a_node_with_fewer_gpus_restores_the_random_state_of_those_it_has(tmp_path, monkeypatch):
+    import train as module
+
+    torch.manual_seed(0)
+    train(config=small_config(), max_steps=2, eval_interval=1, device="cpu", output_dir=tmp_path / "first")
+    last_path = next((tmp_path / "first").glob("*/last.pt"))
+    last = torch.load(last_path, weights_only=True)
+    torch.save({**last, "rng": {**last["rng"], "cuda": [torch.get_rng_state(), torch.get_rng_state()]}}, last_path)
+    restored = []
+    monkeypatch.setattr(module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(module.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(module.torch.cuda, "get_rng_state_all", lambda: [])
+    monkeypatch.setattr(module.torch.cuda, "set_rng_state_all", restored.extend)
+    train(max_steps=3, eval_interval=1, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
+    assert len(restored) == 1
 
 
 def test_a_resume_is_refused_in_plain_words_when_it_has_nothing_to_continue(tmp_path):

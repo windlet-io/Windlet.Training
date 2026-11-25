@@ -2,6 +2,7 @@ import argparse
 import dataclasses
 import json
 import math
+import os
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -108,8 +109,9 @@ def save_last(directory, model, optimiser, config, tokeniser, *, next_step, eval
             "optimiser": {"t": optimiser.t, "ms": optimiser.ms, "vs": optimiser.vs},
             "rng": {"cpu": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []},
         },
-        Path(directory) / "last.pt",
+        Path(directory) / "last.pt.tmp",
     )
+    os.replace(Path(directory) / "last.pt.tmp", Path(directory) / "last.pt")
 
 
 def find_last(resume):
@@ -163,15 +165,17 @@ def train(
         optimiser.t = last["optimiser"]["t"]
         for kept, saved in zip(optimiser.ms + optimiser.vs, last["optimiser"]["ms"] + last["optimiser"]["vs"]):
             kept.copy_(saved)
-        lowest_validation_average = last["best_validation"]
         first_step = last["next_step"]
         skip_evaluation = last["evaluated"]
         best = last_path.parent / "checkpoint.pt"
         if best.exists():
             shutil.copy(best, directory / "checkpoint.pt")
+            lowest_validation_average = last["best_validation"]
         torch.set_rng_state(last["rng"]["cpu"].cpu())
-        if torch.cuda.is_available() and last["rng"]["cuda"]:
-            torch.cuda.set_rng_state_all([state.cpu() for state in last["rng"]["cuda"]])
+        if torch.cuda.is_available():
+            states = last["rng"]["cuda"][: torch.cuda.device_count()]
+            if states:
+                torch.cuda.set_rng_state_all([state.cpu() for state in states])
     for step in range(first_step, max_steps):
         lr = get_learning_rate(
             step,
