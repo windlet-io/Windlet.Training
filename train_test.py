@@ -176,3 +176,88 @@ def test_save_checkpoint_then_load_model_returns_input(tmp_path):
     loaded_dict = loaded_model.state_dict()
     for name, tensor in model.state_dict().items():
         assert torch.equal(tensor, loaded_dict[name])
+
+
+def small_config():
+    return ModelConfig(vocab_size=65, n_layer=1, n_head=1, n_embedding_dimension=16, block_size=16)
+
+
+def lines_of(captured):
+    return [json.loads(line[len("windlet-training/1 "):]) for line in captured.splitlines() if line.startswith("windlet-training/1 ")]
+
+
+def test_train_keeps_where_it_stopped_with_the_optimiser_beside_the_best_checkpoint(tmp_path):
+    torch.manual_seed(0)
+    train(config=small_config(), max_steps=3, eval_interval=1, device="cpu", output_dir=tmp_path)
+    last = torch.load(next(tmp_path.glob("*/last.pt")), weights_only=True)
+    assert last["next_step"] == 3
+    assert last["optimiser"]["t"] == 3
+    assert len(last["optimiser"]["ms"]) == len(last["optimiser"]["vs"]) == len(list(GPT(small_config()).parameters()))
+    assert set(last) >= {"state", "config", "tokeniser", "best_validation", "rng"}
+    assert next(tmp_path.glob("*/checkpoint.pt")).exists()
+
+
+def test_a_run_resumed_from_its_last_evaluation_ends_with_the_weights_of_one_run(tmp_path, monkeypatch, capsys):
+    import train as module
+
+    torch.manual_seed(0)
+    whole, _ = train(config=small_config(), max_steps=8, eval_interval=2, device="cpu", output_dir=tmp_path / "whole")
+    capsys.readouterr()
+
+    saved = module.save_last
+
+    def stopped_at_four(*args, **kwargs):
+        saved(*args, **kwargs)
+        if kwargs["next_step"] == 4:
+            raise SystemExit("deadline")
+
+    monkeypatch.setattr(module, "save_last", stopped_at_four)
+    torch.manual_seed(0)
+    with pytest.raises(SystemExit, match="deadline"):
+        train(config=small_config(), max_steps=8, eval_interval=2, device="cpu", output_dir=tmp_path / "first")
+    first = lines_of(capsys.readouterr().out)
+    monkeypatch.setattr(module, "save_last", saved)
+
+    torch.manual_seed(123)
+    resumed, _ = train(max_steps=8, eval_interval=2, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
+    second = lines_of(capsys.readouterr().out)
+
+    assert [line["step"] for line in first] == [0, 2, 4]
+    assert [line["step"] for line in second] == [6]
+    for name, tensor in whole.state_dict().items():
+        assert torch.equal(tensor, resumed.state_dict()[name]), name
+    assert torch.load(next((tmp_path / "second").glob("*/last.pt")), weights_only=True)["optimiser"]["t"] == 8
+
+
+def test_a_finished_run_continues_on_the_same_schedule_from_the_step_it_ended(tmp_path, capsys):
+    torch.manual_seed(0)
+    train(config=small_config(), max_steps=4, eval_interval=2, device="cpu", output_dir=tmp_path / "first", learning_rate=0.5, warm_up_steps=1)
+    capsys.readouterr()
+    train(max_steps=8, eval_interval=2, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first", learning_rate=0.5, warm_up_steps=1)
+    second = lines_of(capsys.readouterr().out)
+    assert [line["step"] for line in second] == [4, 6]
+    assert second[0]["lr"] == pytest.approx(get_learning_rate(4, warm_up_steps=1, max_steps=8, max_learning_rate=0.5, min_learning_rate=0.05))
+
+
+def test_a_resumed_run_keeps_the_best_checkpoint_it_started_from_until_it_does_better(tmp_path):
+    torch.manual_seed(0)
+    train(config=small_config(), max_steps=4, eval_interval=1, device="cpu", output_dir=tmp_path / "first")
+    best = torch.load(next((tmp_path / "first").glob("*/checkpoint.pt")), weights_only=True)
+    last = torch.load(next((tmp_path / "first").glob("*/last.pt")), weights_only=True)
+    train(max_steps=5, eval_interval=10, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
+    kept = torch.load(next((tmp_path / "second").glob("*/checkpoint.pt")), weights_only=True)
+    assert kept["step"] == best["step"]
+    assert last["best_validation"] < float("inf")
+
+
+def test_a_resume_is_refused_in_plain_words_when_it_has_nothing_to_continue(tmp_path):
+    with pytest.raises(SystemExit, match="no last.pt"):
+        train(max_steps=8, device="cpu", output_dir=tmp_path / "out", resume=tmp_path)
+    torch.manual_seed(0)
+    train(config=small_config(), max_steps=2, eval_interval=1, device="cpu", output_dir=tmp_path / "first")
+    with pytest.raises(SystemExit, match="max-steps"):
+        train(max_steps=2, device="cpu", output_dir=tmp_path / "out", resume=tmp_path / "first")
+    other = tmp_path / "other.txt"
+    other.write_text("abcdefghij " * 100)
+    with pytest.raises(SystemExit, match="characters"):
+        train(max_steps=8, device="cpu", output_dir=tmp_path / "out", resume=tmp_path / "first", input_data_path=other)

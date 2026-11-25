@@ -16,7 +16,10 @@ uv run pytest
 curl -o shakespeare.txt https://raw.githubusercontent.com/karpathy/char-rnn/6f9487a6fe5b420b7ca9afb0d7c078e37c1d1b4e/data/tinyshakespeare/input.txt
 uv run python train.py --input-data-path shakespeare.txt --output-dir runs --max-steps 5000
 uv run python generate.py runs/<run>/checkpoint.pt --prompt "ROMEO:"
+uv run python train.py --input-data-path shakespeare.txt --output-dir runs --max-steps 10000 --resume runs/<run>
 ```
+
+Beside `checkpoint.pt`, the weights of the lowest validation loss that the Models tab and `gpt-serve` load, a run keeps `last.pt` at every evaluation and when it ends: its weights, the optimiser's state, the random state and the step it would take next. `--resume` takes a run's folder, or any folder above it, and continues from the newest `last.pt` there. It keeps the model's size from that run, and `--max-steps` stays the total, so the learning rate follows the same warm-up and cosine to the new total and the `windlet-training/1` lines carry on from that step. A run cut off at an evaluation and resumed with the same total ends with the weights one uninterrupted run would have. The new run's folder starts with the earlier best `checkpoint.pt` and replaces it only when it does better. It refuses a text with other characters than the run's, and a total that is not past the step it stopped at. On Windlet, a template's `resume` passes `--resume /input/orders/<order id>`, the folder an earlier order's output unpacks to (image contract 1.0).
 
 ## Release
 

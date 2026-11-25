@@ -2,6 +2,7 @@ import argparse
 import dataclasses
 import json
 import math
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -95,6 +96,40 @@ def save_checkpoint(model, config, tokeniser, step, path):
     torch.save(obj, file_path)
 
 
+def save_last(directory, model, optimiser, config, tokeniser, *, next_step, evaluated, best_validation):
+    torch.save(
+        {
+            "state": model.state_dict(),
+            "config": dataclasses.asdict(config),
+            "tokeniser": tokeniser.chars,
+            "next_step": next_step,
+            "evaluated": evaluated,
+            "best_validation": best_validation,
+            "optimiser": {"t": optimiser.t, "ms": optimiser.ms, "vs": optimiser.vs},
+            "rng": {"cpu": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []},
+        },
+        Path(directory) / "last.pt",
+    )
+
+
+def find_last(resume):
+    resume = Path(resume)
+    found = [resume] if resume.is_file() else sorted(resume.rglob("last.pt"))
+    if not found:
+        raise SystemExit(f"--resume: no last.pt under {resume}, so there is no run to continue: name the output of a run this trainer wrote")
+    return found[-1]
+
+
+def resumed(resume, tokeniser, max_steps, device):
+    path = find_last(resume)
+    last = torch.load(path, map_location=device, weights_only=True)
+    if last["tokeniser"] != tokeniser.chars:
+        raise SystemExit("--resume: the text's characters differ from the run it continues: give it the text that run trained on")
+    if max_steps <= last["next_step"]:
+        raise SystemExit(f"--resume: the run stopped at step {last['next_step']}, so --max-steps, the total, must be more than {last['next_step']}")
+    return path, last
+
+
 def train(
     max_steps=5000,
     batch_size=64,
@@ -105,18 +140,39 @@ def train(
     input_data_path=DEFAULT_DATA_PATH,
     learning_rate=1e-3,
     warm_up_steps=100,
+    resume=None,
 ):
-    directory = make_directory(output_dir)
     data_path = Path(input_data_path)
     training, validation, tokeniser = load_data(data_path)
-    if config is None:
+    last = None
+    if resume is not None:
+        last_path, last = resumed(resume, tokeniser, max_steps, device)
+        config = ModelConfig(**last["config"])
+    elif config is None:
         config = ModelConfig(vocab_size=tokeniser.vocab_size)
+    directory = make_directory(output_dir)
     max_norm = 1.0
     model = GPT(config).to(device)
     optimiser = AdamW(model.parameters())
     stats = []
     lowest_validation_average = float("inf")
-    for step in range(max_steps):
+    first_step = 0
+    skip_evaluation = False
+    if last is not None:
+        model.load_state_dict(last["state"])
+        optimiser.t = last["optimiser"]["t"]
+        for kept, saved in zip(optimiser.ms + optimiser.vs, last["optimiser"]["ms"] + last["optimiser"]["vs"]):
+            kept.copy_(saved)
+        lowest_validation_average = last["best_validation"]
+        first_step = last["next_step"]
+        skip_evaluation = last["evaluated"]
+        best = last_path.parent / "checkpoint.pt"
+        if best.exists():
+            shutil.copy(best, directory / "checkpoint.pt")
+        torch.set_rng_state(last["rng"]["cpu"].cpu())
+        if torch.cuda.is_available() and last["rng"]["cuda"]:
+            torch.cuda.set_rng_state_all([state.cpu() for state in last["rng"]["cuda"]])
+    for step in range(first_step, max_steps):
         lr = get_learning_rate(
             step,
             warm_up_steps=warm_up_steps,
@@ -124,7 +180,7 @@ def train(
             max_learning_rate=learning_rate,
             min_learning_rate=learning_rate / 10,
         )
-        if step % eval_interval == 0:
+        if step % eval_interval == 0 and not (skip_evaluation and step == first_step):
             validation_average = estimate_loss(
                 model, validation, config, batch_size, device
             )
@@ -151,6 +207,7 @@ def train(
 
             # Windlet log
             print("windlet-training/1 " + json.dumps({"step": step, "loss": float(training_average), "val_loss": float(validation_average), "lr": float(lr), "sample": sample}), flush=True)
+            save_last(directory, model, optimiser, config, tokeniser, next_step=step, evaluated=True, best_validation=lowest_validation_average)
 
         x, y = get_batch(training, config.block_size, batch_size, device)
         logits = model(x)
@@ -160,6 +217,7 @@ def train(
         optimiser.learning_rate = lr
         optimiser.step()
         optimiser.zero_grad()
+    save_last(directory, model, optimiser, config, tokeniser, next_step=max_steps, evaluated=False, best_validation=lowest_validation_average)
     log_losses(stats, directory)
     return model, tokeniser
 
@@ -171,5 +229,6 @@ if __name__ == "__main__":
     parser.add_argument("--max-steps", default=5000, type=int)
     parser.add_argument("--learning-rate", default=1e-3, type=float)
     parser.add_argument("--warm-up-steps", default=100, type=int)
+    parser.add_argument("--resume", default=None, type=str)
     args = parser.parse_args()
-    train(input_data_path=args.input_data_path, output_dir=args.output_dir, max_steps=args.max_steps, learning_rate=args.learning_rate, warm_up_steps=args.warm_up_steps)
+    train(input_data_path=args.input_data_path, output_dir=args.output_dir, max_steps=args.max_steps, learning_rate=args.learning_rate, warm_up_steps=args.warm_up_steps, resume=args.resume)
