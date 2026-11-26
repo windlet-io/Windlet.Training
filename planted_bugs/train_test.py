@@ -189,6 +189,8 @@ def test_a_run_with_patience_ends_itself_and_a_resume_at_the_same_patience_ends_
     _, last = resumed(tmp_path / "first", steps=12)
     again = run(tmp_path / "again", [], last=last, steps=12, patience=None)
     assert again["stopped_early"] and again["step"] == 9 and steps_of(capsys.readouterr().out) == []
+    _, kept = resumed(tmp_path / "again", steps=12)
+    assert kept["next_step"] == 9 and kept["progress"]["stopped"], "the order that ended at once can be continued in turn"
 
     on = run(tmp_path / "on", [1.0, 0.5], last=last, steps=12, patience=5)
     assert not on["stopped_early"] and on["step"] == 12 and on["best_step"] == 12

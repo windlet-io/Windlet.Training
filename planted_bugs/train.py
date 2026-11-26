@@ -274,6 +274,7 @@ def fit(model, trainable, encoded, val, evaluator, args, output, *, rank, data, 
         result, said = last["result"], last["said"]
         if carried is not None and carried.exists() and carried.resolve() != (Path(output) / "adapter.pt").resolve():
             shutil.copyfile(carried, Path(output) / "adapter.pt")
+        save_last(output, model, optimiser, progress, rank=rank, data=data, next_step=step, result=result, said=said, patience=patience)
     else:
         if last is not None:
             restore_adapter(model, best_adapter(last, carried))
