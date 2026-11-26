@@ -25,7 +25,7 @@ It lives in this repository (11.6 MB), because the Windlet Playground offers it 
 |---|---|
 | `plant.py` | mines functions from the clones, plants one mutation per function, writes the pairs |
 | `lora.py` | wraps each matched linear layer in a frozen copy plus a trainable low-rank correction, and saves only the correction |
-| `train.py` | LoRA (rank 16, every projection) on Qwen2.5-Coder-1.5B-Instruct, loss on the answer tokens only; evaluates at step 0 and every tenth of the run, prints Windlet's `windlet-training/1` metric lines, keeps the adapter of the lowest validation loss and writes before/after answers for a few val functions |
+| `train.py` | LoRA (rank 16, every projection) on Qwen2.5-Coder-1.5B-Instruct, loss on the answer tokens only; evaluates at step 0 and every tenth of the run, prints Windlet's `windlet-training/1` metric lines, keeps the adapter of the lowest validation loss and the run's last state, ends itself with patience, continues a run with `--resume`, and writes before/after answers for a few val functions |
 | `Dockerfile` | the image the Playground runs, with the base model baked in, so a node never downloads it from Hugging Face |
 
 ```
@@ -34,7 +34,21 @@ uv run python -m planted_bugs.train --steps 300
 docker buildx build -f planted_bugs/Dockerfile -t registry.windlet.io/playground/planted-bugs:<version> --push .
 ```
 
-In the image the data is `/input/planted-bugs.jsonl` and everything it keeps goes to `/output`: `adapter.pt`, `samples.json` (the before/after answers) and `result.json`.
+In the image the data is `/input/planted-bugs.jsonl` and everything it keeps goes to `/output`: `adapter.pt`, `adapter-last.pt`, `samples.json` (the before/after answers) and `result.json`.
+
+## Settings, patience and resume (spec#370)
+
+- `--rank`: the adapter's rank, 1 to 64; 16 when left out.
+- `--eval-interval`: steps between evaluations; 0, the default, is a tenth of the run and at least 10.
+- `--patience`: how many evaluations may pass without a lower validation loss before the run ends itself, 0 to 50; 0, the default, is off. A run that ends itself prints `Stopped early at step …` with the step of its lowest validation loss, whose adapter `adapter.pt` holds.
+- `--steps`: the run's total, counted from the start of a run it continues.
+
+At every evaluation a run replaces `adapter-last.pt` whole: the adapter, the optimiser's state, the step it reached, its rank, a digest of its functions file, its best validation loss and the evaluations since, its patience, its last scores and answers, where it is in its pass over the data and the random state. `--resume` takes a run's output, or a folder above it, and continues from the newest `adapter-last.pt` there. It keeps the run's rank (another is refused) and refuses a total that is not past the step it reached; `--lr` is taken as given. Patience left out is the run's own; given, it replaces it.
+
+- **The same functions file** (by its digest): it carries on as one uninterrupted run would, from the same batch of the same pass, with the run's best adapter, best validation loss and patience count, so a run cut off and continued with the same total ends with the adapter one run would have. Continued with the same patience, a run that ended itself ends there again before another step; with a higher one, or 0, it trains on.
+- **Another functions file**: it continues the adapter on it. It first evaluates the adapter on the new file's val functions, at the step the run reached, writes it as `adapter.pt`, and counts its best and its patience from there, so the run fine-tunes the best adapter further on new data. The learning rate follows its warm-up and cosine to the new total from that step: a run that reached its last step climbs back up the curve.
+
+On Windlet the template's `resume` passes `--resume /input/orders/<order id>`, the folder an earlier order's output unpacks to (image contract 1.0), and `resume_file` is `adapter-last.pt`.
 
 ## Metrics
 

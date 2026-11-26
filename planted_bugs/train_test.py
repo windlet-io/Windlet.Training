@@ -1,4 +1,13 @@
-from planted_bugs.train import auc, named_line, pick_samples
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+from transformers import Qwen2Config, Qwen2ForCausalLM
+
+import planted_bugs.train as module
+from planted_bugs.lora import apply_lora
+from planted_bugs.train import LAST, PROJECTIONS, auc, fit, named_line, parser, pick_samples, resumed
 
 
 def row(pair, repo, bug_line, mutation):
@@ -27,3 +36,150 @@ def test_pick_samples_returns_both_rows_of_each_chosen_pair():
 def test_pick_samples_prefers_mutations_not_yet_shown():
     val = [row(0, "a", 3, "eq-ne"), row(1, "b", 4, "eq-ne"), row(2, "b", 5, "lt-le")]
     assert pick_samples(val, 2) == [0, 2]
+
+
+VAL = [row(0, "a", None, None), row(0, "a", 3, "eq-ne")]
+
+
+def tiny():
+    torch.manual_seed(0)
+    model = Qwen2ForCausalLM(Qwen2Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=64))
+    model.config.use_cache = False
+    trainable = apply_lora(model, 2, 4, PROJECTIONS)
+    return model, trainable
+
+
+def items():
+    generator = torch.Generator().manual_seed(1)
+    return [(torch.randint(1, 32, (6 + k % 3,), generator=generator).tolist(), 4) for k in range(8)]
+
+
+def scripted(losses):
+    left = list(losses)
+
+    def evaluator(model):
+        return {"val_loss": left.pop(0)}, ["none", "3"]
+
+    return evaluator
+
+
+def settings(**kwargs):
+    return SimpleNamespace(**({"steps": 10, "lr": 1e-2, "max_tokens": 20, "eval_interval": 3, "samples": 1, "seed": 0, "patience": 0} | kwargs))
+
+
+def run(path, losses, data="a", last=None, carried=None, **kwargs):
+    model, trainable = tiny()
+    path.mkdir(parents=True, exist_ok=True)
+    return fit(model, trainable, items(), VAL, scripted(losses), settings(**kwargs), path, rank=2, data=data, pad_id=0, last=last, carried=carried)
+
+
+def stored(path):
+    return torch.load(path / LAST, map_location="cpu", weights_only=True)
+
+
+def steps_of(out):
+    return [json.loads(line[len(module.METRICS):])["step"] for line in out.splitlines() if line.startswith(module.METRICS) and "val_loss" in line]
+
+
+def cut_at(monkeypatch, at):
+    saved = module.save_last
+
+    def stopped(*args, **kwargs):
+        saved(*args, **kwargs)
+        if kwargs["next_step"] == at:
+            raise SystemExit("deadline")
+
+    monkeypatch.setattr(module, "save_last", stopped)
+    return lambda: monkeypatch.setattr(module, "save_last", saved)
+
+
+LOSSES = [3.0, 2.0, 2.5, 1.5, 1.8]
+
+
+def test_a_run_cut_off_mid_epoch_and_resumed_on_the_same_data_ends_with_the_adapter_of_one_run(tmp_path, monkeypatch, capsys):
+    run(tmp_path / "whole", LOSSES)
+    assert steps_of(capsys.readouterr().out) == [0, 3, 6, 9, 10]
+    whole = stored(tmp_path / "whole")
+
+    put_back = cut_at(monkeypatch, 6)
+    with pytest.raises(SystemExit, match="deadline"):
+        run(tmp_path / "first", LOSSES)
+    put_back()
+    capsys.readouterr()
+    _, last = resumed(tmp_path / "first", rank=None, steps=10)
+    done = run(tmp_path / "second", LOSSES[3:], last=last, carried=tmp_path / "first" / "adapter.pt")
+
+    assert steps_of(capsys.readouterr().out) == [9, 10]
+    assert done["first_step"] == 6 and done["step"] == 10 and done["best_step"] == 9
+    second = stored(tmp_path / "second")
+    assert all(torch.equal(whole["adapter"][name], second["adapter"][name]) for name in whole["adapter"])
+    assert all(torch.equal(a, b) for a, b in zip(torch.load(tmp_path / "whole" / "adapter.pt").values(), torch.load(tmp_path / "second" / "adapter.pt").values()))
+
+
+def test_a_resume_on_the_same_data_keeps_the_best_adapter_it_started_from_until_it_does_better(tmp_path, monkeypatch, capsys):
+    put_back = cut_at(monkeypatch, 3)
+    with pytest.raises(SystemExit, match="deadline"):
+        run(tmp_path / "first", [3.0, 2.0])
+    put_back()
+    best = torch.load(tmp_path / "first" / "adapter.pt")
+    _, last = resumed(tmp_path / "first", rank=None, steps=10)
+    run(tmp_path / "second", [2.5, 2.6, 2.7], last=last, carried=tmp_path / "first" / "adapter.pt")
+    kept = torch.load(tmp_path / "second" / "adapter.pt")
+    assert all(torch.equal(best[name], kept[name]) for name in best)
+    assert stored(tmp_path / "second")["best_step"] == 3
+
+
+def test_a_resume_on_other_data_evaluates_the_adapter_it_continues_and_counts_its_best_and_patience_from_there(tmp_path, capsys):
+    run(tmp_path / "first", LOSSES, steps=6)
+    capsys.readouterr()
+    _, last = resumed(tmp_path / "first", rank=None, steps=12)
+    done = run(tmp_path / "second", [9.0, 9.5, 9.6], data="b", last=last, steps=12, eval_interval=3, patience=2)
+    out = capsys.readouterr().out
+    assert steps_of(out) == [6, 9, 12]
+    assert done["best_step"] == 6 and done["stopped_early"]
+    assert "Stopped early at step 12 of 12" in out and "reached at step 6" in out
+    continued = torch.load(tmp_path / "second" / "adapter.pt")
+    assert all(torch.equal(continued[name], last["adapter"][name]) for name in continued)
+    assert stored(tmp_path / "second")["data"] == "b"
+
+
+def test_a_run_with_patience_ends_itself_and_a_resume_at_the_same_patience_ends_before_another_step(tmp_path, capsys):
+    done = run(tmp_path / "first", [3.0, 2.0, 2.5, 2.6, 1.0], patience=2)
+    out = capsys.readouterr().out
+    assert done["stopped_early"] and done["step"] == 9 and steps_of(out) == [0, 3, 6, 9]
+    assert "Stopped early at step 9 of 10" in out and "reached at step 3" in out
+
+    _, last = resumed(tmp_path / "first", rank=None, steps=12)
+    again = run(tmp_path / "again", [], last=last, steps=12, patience=None)
+    assert again["stopped_early"] and again["step"] == 9 and steps_of(capsys.readouterr().out) == []
+
+    on = run(tmp_path / "on", [1.0, 0.5], last=last, steps=12, patience=5)
+    assert not on["stopped_early"] and on["step"] == 12 and on["best_step"] == 12
+    assert steps_of(capsys.readouterr().out) == [12]
+
+
+def test_patience_off_trains_to_the_last_step_however_the_validation_loss_goes(tmp_path, capsys):
+    done = run(tmp_path / "run", [1.0, 2.0, 3.0, 4.0, 5.0], patience=0)
+    assert done["step"] == 10 and not done["stopped_early"] and done["best_step"] == 0
+    assert not (tmp_path / "run" / "adapter.pt").exists()
+
+
+def test_a_resume_is_refused_in_plain_words_when_it_has_nothing_it_can_continue(tmp_path):
+    with pytest.raises(SystemExit, match=f"no {LAST} under"):
+        resumed(tmp_path, rank=None, steps=10)
+    torch.save({"state": {}, "next_step": 5}, tmp_path / "last.pt")
+    with pytest.raises(SystemExit, match="is not a planted-bugs run's"):
+        resumed(tmp_path / "last.pt", rank=None, steps=10)
+    run(tmp_path / "run", LOSSES, steps=6)
+    with pytest.raises(SystemExit, match="rank 2, so --rank must be 2, or left out"):
+        resumed(tmp_path / "run", rank=16, steps=12)
+    with pytest.raises(SystemExit, match="stopped at step 6, so --steps, the total, must be more than 6"):
+        resumed(tmp_path / "run", rank=2, steps=6)
+
+
+@pytest.mark.parametrize("flag,good,bad", [("--rank", "16", "0"), ("--rank", "64", "65"), ("--patience", "5", "51"), ("--patience", "0", "2.5"), ("--eval-interval", "0", "-1"), ("--steps", "500", "0")])
+def test_the_settings_are_refused_in_plain_words_out_of_their_range(flag, good, bad, capsys):
+    assert parser().parse_args([flag, good]) is not None
+    with pytest.raises(SystemExit):
+        parser().parse_args([flag, bad])
+    assert f"{flag} is" in capsys.readouterr().err

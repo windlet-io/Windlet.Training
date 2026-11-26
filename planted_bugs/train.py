@@ -1,8 +1,10 @@
 import argparse
+import hashlib
 import json
 import os
 import random
 import re
+import shutil
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -15,13 +17,15 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from optimiser import AdamW, clip_gradients
 from planted_bugs.lora import apply_lora, save_lora_adapter
-from train import get_learning_rate
+from train import bounded, get_learning_rate
 
 MODEL = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
 IGNORE = -100
 PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "out_proj", "gate_proj", "up_proj", "down_proj")
 
 METRICS = "windlet-training/1 "
+LAST = "adapter-last.pt"
+TRAINER = "planted-bugs"
 SYSTEM = (
     "You review code. One line of the function below may contain a small bug: an inverted or wrong comparison, "
     "a wrong logical operator, a flipped boolean, a dropped negation, a dropped null check or an off-by-one. "
@@ -61,15 +65,15 @@ def make_batches(items, max_tokens, rng):
     return batches
 
 
-def left_padded(sequences, pad_id):
+def left_padded(sequences, pad_id, device):
     width = max(len(s) for s in sequences)
-    ids = torch.tensor([[pad_id] * (width - len(s)) + s for s in sequences], device="cuda")
-    mask = torch.tensor([[0] * (width - len(s)) + [1] * len(s) for s in sequences], device="cuda")
+    ids = torch.tensor([[pad_id] * (width - len(s)) + s for s in sequences], device=device)
+    mask = torch.tensor([[0] * (width - len(s)) + [1] * len(s) for s in sequences], device=device)
     return ids, mask
 
 
 def answer_logits(model, batch, pad_id):
-    ids, mask = left_padded([ids for ids, _ in batch], pad_id)
+    ids, mask = left_padded([ids for ids, _ in batch], pad_id, model.device)
     labels = torch.full_like(ids, IGNORE)
     width = ids.shape[1]
     for k, (sequence, prompt_length) in enumerate(batch):
@@ -91,7 +95,7 @@ def auc(scores, labels):
 def answers(model, tokeniser, rows, pad_id, max_tokens):
     said = {}
     for batch in make_batches([(prompt_ids(r, tokeniser), i) for i, r in enumerate(rows)], max_tokens, random.Random(0)):
-        ids, mask = left_padded([ids for ids, _ in batch], pad_id)
+        ids, mask = left_padded([ids for ids, _ in batch], pad_id, model.device)
         out = model.generate(input_ids=ids, attention_mask=mask, max_new_tokens=6, do_sample=False, pad_token_id=pad_id)
         for k, (_, i) in enumerate(batch):
             said[i] = tokeniser.decode(out[k, ids.shape[1] :], skip_special_tokens=True).strip()
@@ -155,37 +159,112 @@ def metrics(step, values):
     print(METRICS + json.dumps({"step": step, **{k: round(v, 5) for k, v in values.items()}}), flush=True)
 
 
-def train(args):
-    torch.manual_seed(args.seed)
-    rng = random.Random(args.seed)
-    started = time.time()
-    tokeniser = AutoTokenizer.from_pretrained(args.model)
-    pad_id = tokeniser.pad_token_id if tokeniser.pad_token_id is not None else tokeniser.eos_token_id
-    none_id = tokeniser(" none", add_special_tokens=False).input_ids[0]
-    train_rows, val = load(args.input_data_path)
-    encoded = [encode(r, tokeniser) for r in train_rows]
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).to("cuda")
-    trainable = apply_lora(model, args.rank, 2 * args.rank, PROJECTIONS)
-    model.gradient_checkpointing_enable()
-    model.enable_input_require_grads()
-    model.config.use_cache = False
+def data_digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def trainable_names(model):
+    return [name for name, parameter in model.named_parameters() if parameter.requires_grad]
+
+
+def save_last(output, model, optimiser, *, rank, data, next_step, result, said, best_validation, best_step, since_best, patience, epoch_state, batch):
+    names = trainable_names(model)
+    parameters = dict(model.named_parameters())
+    torch.save(
+        {
+            "trainer": TRAINER,
+            "rank": rank,
+            "data": data,
+            "adapter": {name: parameters[name].detach() for name in names},
+            "optimiser": {"t": optimiser.t, "ms": dict(zip(names, optimiser.ms)), "vs": dict(zip(names, optimiser.vs))},
+            "next_step": next_step,
+            "result": result,
+            "said": said,
+            "best_validation": best_validation,
+            "best_step": best_step,
+            "since_best": since_best,
+            "patience": patience,
+            "epoch_state": epoch_state,
+            "batch": batch,
+            "rng": {"cpu": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []},
+        },
+        Path(output) / f"{LAST}.tmp",
+    )
+    os.replace(Path(output) / f"{LAST}.tmp", Path(output) / LAST)
+
+
+def find_last(resume):
+    resume = Path(resume)
+    found = [resume] if resume.is_file() else sorted(resume.rglob(LAST))
+    if not found:
+        raise SystemExit(f"--resume: no {LAST} under {resume}, so there is no planted-bugs run to continue: name the output of a run this trainer wrote")
+    return found[-1]
+
+
+def resumed(resume, *, rank, steps):
+    path = find_last(resume)
+    last = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(last, dict) or last.get("trainer") != TRAINER:
+        raise SystemExit(f"--resume: {path} is not a planted-bugs run's: name the output of a run this trainer wrote")
+    if rank is not None and rank != last["rank"]:
+        raise SystemExit(f"--resume: the run's adapter has rank {last['rank']}, so --rank must be {last['rank']}, or left out")
+    if steps <= last["next_step"]:
+        raise SystemExit(f"--resume: the run stopped at step {last['next_step']}, so --steps, the total, must be more than {last['next_step']}")
+    return path, last
+
+
+def restore(model, optimiser, last):
+    names = trainable_names(model)
+    if set(names) != set(last["adapter"]):
+        raise SystemExit("--resume: the run's adapter does not fit this model: continue it on the model it was trained on")
+    parameters = dict(model.named_parameters())
+    with torch.no_grad():
+        for name in names:
+            parameters[name].copy_(last["adapter"][name])
+    optimiser.t = last["optimiser"]["t"]
+    for name, m, v in zip(names, optimiser.ms, optimiser.vs):
+        m.copy_(last["optimiser"]["ms"][name])
+        v.copy_(last["optimiser"]["vs"][name])
+    torch.set_rng_state(last["rng"]["cpu"].cpu())
+    if torch.cuda.is_available():
+        states = last["rng"]["cuda"][: torch.cuda.device_count()]
+        if states:
+            torch.cuda.set_rng_state_all([state.cpu() for state in states])
+
+
+def fit(model, trainable, encoded, val, evaluator, args, output, *, rank, data, pad_id, last=None, carried=None):
+    """Trains the adapter to args.steps from a new run, or from a run's last state: on the same data it carries on as one uninterrupted run would, and on other data it starts its best and patience over from an evaluation of the adapter it continues."""
+    patience = args.patience if args.patience is not None else (last["patience"] if last is not None else 0)
     optimiser = AdamW(trainable, weight_decay=0.0)
-    output = Path(args.output_dir)
-    output.mkdir(parents=True, exist_ok=True)
     eval_interval = args.eval_interval or max(10, args.steps // 10)
     samples = pick_samples(val, args.samples)
-    print(f"{len(train_rows)} training and {len(val)} validation functions from {len({r['repo'] for r in train_rows + val})} repositories, loaded in {time.time() - started:.0f} s", flush=True)
-
-    result, said = evaluate(model, tokeniser, val, pad_id, none_id, args.max_tokens)
-    metrics(0, result)
+    rng = random.Random(args.seed)
+    if last is not None:
+        restore(model, optimiser, last)
+    step = first_step = last["next_step"] if last is not None else 0
+    if last is not None and last["data"] == data:
+        result, said = last["result"], last["said"]
+        best, best_step, since_best = last["best_validation"], last["best_step"], last["since_best"]
+        epoch_state, skip = last["epoch_state"], last["batch"]
+        if carried is not None and carried.exists():
+            shutil.copyfile(carried, Path(output) / "adapter.pt")
+    else:
+        result, said = evaluator(model)
+        metrics(step, result)
+        best, best_step, since_best = result["val_loss"], step, 0
+        epoch_state, skip = rng.getstate(), 0
+        if last is not None:
+            save_lora_adapter(model, output)
+        save_last(output, model, optimiser, rank=rank, data=data, next_step=step, result=result, said=said, best_validation=best, best_step=best_step, since_best=since_best, patience=patience, epoch_state=epoch_state, batch=skip)
     before = {i: said[i] for i in samples}
-    best = result["val_loss"]
-    step = 0
+    stopped = bool(patience) and since_best >= patience
     loss_sum = tokens = 0
-    while step < args.steps:
-        for batch in make_batches(encoded, args.max_tokens, rng):
+    while step < args.steps and not stopped:
+        rng.setstate(epoch_state)
+        batches = make_batches(encoded, args.max_tokens, rng)
+        for index in range(skip, len(batches)):
             lr = get_learning_rate(step, warm_up_steps=min(20, args.steps // 5 + 1), max_steps=args.steps, max_learning_rate=args.lr, min_learning_rate=args.lr / 10)
-            logits, targets, _ = answer_logits(model, batch, pad_id)
+            logits, targets, _ = answer_logits(model, batches[index], pad_id)
             loss = F.cross_entropy(logits, targets, reduction="sum")
             (loss / len(targets)).backward()
             clip_gradients(trainable, 1.0)
@@ -199,33 +278,76 @@ def train(args):
                 metrics(step, {"loss": loss_sum / tokens, "lr": lr})
                 loss_sum = tokens = 0
             if step % eval_interval == 0 or step == args.steps:
-                result, said = evaluate(model, tokeniser, val, pad_id, none_id, args.max_tokens)
+                result, said = evaluator(model)
                 metrics(step, result)
                 if result["val_loss"] < best:
-                    best = result["val_loss"]
+                    best, best_step, since_best = result["val_loss"], step, 0
                     save_lora_adapter(model, output)
-            if step >= args.steps:
+                else:
+                    since_best += 1
+                save_last(output, model, optimiser, rank=rank, data=data, next_step=step, result=result, said=said, best_validation=best, best_step=best_step, since_best=since_best, patience=patience, epoch_state=epoch_state, batch=index + 1)
+                stopped = bool(patience) and since_best >= patience
+            if stopped or step >= args.steps:
                 break
+        epoch_state, skip = rng.getstate(), 0
+    if stopped:
+        print(
+            f"Stopped early at step {step} of {args.steps}: the validation loss has not fallen below {best:.4f}, reached at step {best_step}, "
+            f"in {since_best} evaluations (patience {patience}). adapter.pt holds that step's adapter; continue this run with a higher patience, or 0 to train to its last step.",
+            flush=True,
+        )
+    return {"step": step, "first_step": first_step, "best_step": best_step, "stopped_early": stopped, "result": result, "said": said, "before": before, "samples": samples}
 
-    rows = [{"repo": val[i]["repo"], "path": val[i]["path"], "licence": val[i]["licence"], "code": val[i]["code"], "bug_line": val[i]["bug_line"], "mutation": val[i]["mutation"], "before": before[i], "after": said[i]} for i in samples]
+
+def train(args):
+    started = time.time()
+    last_path, last = resumed(args.resume, rank=args.rank, steps=args.steps) if args.resume else (None, None)
+    rank = last["rank"] if last is not None else (args.rank or 16)
+    torch.manual_seed(args.seed)
+    tokeniser = AutoTokenizer.from_pretrained(args.model)
+    pad_id = tokeniser.pad_token_id if tokeniser.pad_token_id is not None else tokeniser.eos_token_id
+    none_id = tokeniser(" none", add_special_tokens=False).input_ids[0]
+    train_rows, val = load(args.input_data_path)
+    encoded = [encode(r, tokeniser) for r in train_rows]
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).to("cuda")
+    trainable = apply_lora(model, rank, 2 * rank, PROJECTIONS)
+    model.gradient_checkpointing_enable()
+    model.enable_input_require_grads()
+    model.config.use_cache = False
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    continuing = f"; continuing the run that stopped at step {last['next_step']}" if last is not None else ""
+    print(f"{len(train_rows)} training and {len(val)} validation functions from {len({r['repo'] for r in train_rows + val})} repositories, loaded in {time.time() - started:.0f} s{continuing}", flush=True)
+
+    done = fit(model, trainable, encoded, val, lambda m: evaluate(m, tokeniser, val, pad_id, none_id, args.max_tokens), args, output,
+               rank=rank, data=data_digest(args.input_data_path), pad_id=pad_id, last=last, carried=last_path.parent / "adapter.pt" if last_path is not None else None)
+
+    said, before = done["said"], done["before"]
+    rows = [{"repo": val[i]["repo"], "path": val[i]["path"], "licence": val[i]["licence"], "code": val[i]["code"], "bug_line": val[i]["bug_line"], "mutation": val[i]["mutation"], "before": before[i], "after": said[i]} for i in done["samples"]]
     (output / "samples.json").write_text(json.dumps(rows, indent=2))
-    (output / "result.json").write_text(json.dumps({"model": args.model, "steps": step, "lr": args.lr, "rank": args.rank, "seconds": round(time.time() - started), "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 1), **result}, indent=2))
+    (output / "result.json").write_text(json.dumps({"model": args.model, "steps": done["step"], "first_step": done["first_step"], "best_step": done["best_step"], "stopped_early": done["stopped_early"], "lr": args.lr, "rank": rank, "seconds": round(time.time() - started), "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 1), **done["result"]}, indent=2))
     for row in rows:
         truth = row["bug_line"] or "none"
         print(f"\n{row['repo']} {row['path']} ({row['mutation'] or 'no bug'}): answer {truth}, before {row['before']!r}, after {row['after']!r}")
-    print(f"\n{step} steps in {time.time() - started:.0f} s, peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB", flush=True)
+    print(f"\n{done['step'] - done['first_step']} steps in {time.time() - started:.0f} s, peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB", flush=True)
 
 
-if __name__ == "__main__":
+def parser():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input-data-path", default=str(Path(__file__).parent / "data" / "planted-bugs.jsonl"))
     parser.add_argument("--output-dir", default="./runs/planted-bugs")
     parser.add_argument("--model", default=MODEL)
-    parser.add_argument("--steps", type=int, default=50)
+    parser.add_argument("--steps", type=bounded("--steps", int, 1, 5000), default=50, help="the run's total steps, counted from the start of a run it continues")
     parser.add_argument("--lr", type=float, default=2e-4)
-    parser.add_argument("--rank", type=int, default=16)
+    parser.add_argument("--rank", type=bounded("--rank", int, 1, 64), default=None, help="the adapter's rank, 1 to 64; left out, 16, or the run's own on a resume, which takes no other")
     parser.add_argument("--max-tokens", type=int, default=24576)
-    parser.add_argument("--eval-interval", type=int, default=0)
+    parser.add_argument("--eval-interval", type=bounded("--eval-interval", int, 0, 5000), default=0, help="steps between evaluations; 0, a tenth of the run and at least 10")
+    parser.add_argument("--patience", type=bounded("--patience", int, 0, 50), default=None, help="evaluations without a lower validation loss before the run ends itself, 0 for off; left out, 0, or the run's own on a resume")
+    parser.add_argument("--resume", default=None, help=f"a run's output, or a folder above it, whose newest {LAST} it continues")
     parser.add_argument("--samples", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
-    train(parser.parse_args())
+    return parser
+
+
+if __name__ == "__main__":
+    train(parser().parse_args())
