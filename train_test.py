@@ -410,9 +410,10 @@ def test_a_run_cut_off_and_resumed_keeps_its_patience_count_and_ends_where_one_r
 
 
 @pytest.mark.parametrize("flag,kind,least,most,good,bad", [
-    ("--dropout", float, 0.0, 0.9, "0.2", "0.95"),
-    ("--weight-decay", float, 0.0, 1.0, "0.1", "-0.1"),
-    ("--patience", int, 0, 1000, "5", "2.5"),
+    ("--dropout", float, 0.0, 0.5, "0.2", "0.6"),
+    ("--weight-decay", float, 0.0, 0.5, "0.1", "-0.1"),
+    ("--patience", int, 0, 50, "5", "2.5"),
+    ("--patience", int, 0, 50, "50", "51"),
 ])
 def test_the_brakes_are_refused_in_plain_words_out_of_their_range(flag, kind, least, most, good, bad):
     import argparse
@@ -423,3 +424,64 @@ def test_the_brakes_are_refused_in_plain_words_out_of_their_range(flag, kind, le
     assert parse(good) == kind(good)
     with pytest.raises(argparse.ArgumentTypeError, match=f"{flag} is"):
         parse(bad)
+
+
+def test_a_run_cut_off_at_the_evaluation_that_ends_it_ends_there_when_resumed(tmp_path, monkeypatch, capsys):
+    import train as module
+
+    losses = [3.0, 2.0, 2.5, 2.4, 2.6, 1.0, 1.0, 1.0]
+    saved = module.save_last
+
+    def stopped_at_four(*args, **kwargs):
+        saved(*args, **kwargs)
+        if kwargs["next_step"] == 4:
+            raise SystemExit("deadline")
+
+    monkeypatch.setattr(module, "save_last", stopped_at_four)
+    torch.manual_seed(0)
+    validation_losses(monkeypatch, losses)
+    with pytest.raises(SystemExit, match="deadline"):
+        train(config=small_config(), max_steps=8, eval_interval=1, device="cpu", output_dir=tmp_path / "first", patience=3)
+    capsys.readouterr()
+    monkeypatch.setattr(module, "save_last", saved)
+
+    validation_losses(monkeypatch, losses[5:])
+    train(max_steps=8, eval_interval=1, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
+    out = capsys.readouterr().out
+    assert lines_of(out) == [], "it ends before training another step, as the uninterrupted run did at step 4"
+    assert "Stopped early at step 4 of 8" in out
+    last = torch.load(next((tmp_path / "second").glob("*/last.pt")), weights_only=True)
+    assert (last["next_step"], last["since_best"]) == (4, 3), "its own folder holds where it ended, for a later resume"
+
+
+def test_a_run_that_ended_itself_continues_only_with_a_higher_patience(tmp_path, monkeypatch, capsys):
+    torch.manual_seed(0)
+    validation_losses(monkeypatch, [3.0, 2.0, 2.5, 2.4])
+    train(config=small_config(), max_steps=8, eval_interval=1, device="cpu", output_dir=tmp_path / "first", patience=2)
+    capsys.readouterr()
+
+    validation_losses(monkeypatch, [])
+    train(max_steps=8, eval_interval=1, device="cpu", output_dir=tmp_path / "again", resume=tmp_path / "first")
+    assert "Stopped early at step 3 of 8" in capsys.readouterr().out, "with its own patience it ends where it did"
+
+    validation_losses(monkeypatch, [1.0, 1.0, 1.0, 1.0])
+    train(max_steps=8, eval_interval=1, device="cpu", output_dir=tmp_path / "longer", resume=tmp_path / "first", patience=10)
+    out = capsys.readouterr().out
+    assert [line["step"] for line in lines_of(out)] == [4, 5, 6, 7] and "Stopped early" not in out
+
+
+def test_a_resume_of_a_last_point_from_before_these_settings_takes_the_trainers_own_and_its_best_step(tmp_path, monkeypatch, capsys):
+    torch.manual_seed(0)
+    train(config=small_config(), max_steps=2, eval_interval=1, device="cpu", output_dir=tmp_path / "first")
+    path = next((tmp_path / "first").glob("*/last.pt"))
+    old = torch.load(path, weights_only=True)
+    for key in ("best_step", "since_best", "patience", "weight_decay"):
+        del old[key]
+    torch.save(old, path)
+    best_step = torch.load(path.parent / "checkpoint.pt", weights_only=True)["step"]
+
+    validation_losses(monkeypatch, [9.0, 9.0])
+    train(max_steps=4, eval_interval=1, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first", patience=2)
+    assert f"reached at step {best_step}," in capsys.readouterr().out
+    last = torch.load(next((tmp_path / "second").glob("*/last.pt")), weights_only=True)
+    assert (last["weight_decay"], last["best_step"]) == (0.01, best_step)
