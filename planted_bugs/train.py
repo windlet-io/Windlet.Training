@@ -264,7 +264,7 @@ def fit(model, trainable, encoded, val, evaluator, args, output, *, rank, data, 
         restore_state(model, optimiser, last)
         progress = Progress(**last["progress"])
         result, said = last["result"], last["said"]
-        if carried is not None and carried.exists():
+        if carried is not None and carried.exists() and carried.resolve() != (Path(output) / "adapter.pt").resolve():
             shutil.copyfile(carried, Path(output) / "adapter.pt")
     else:
         if last is not None:

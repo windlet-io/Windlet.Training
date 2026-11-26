@@ -54,10 +54,12 @@ def items():
     return [(torch.randint(1, 32, (6 + k % 3,), generator=generator).tolist(), 4) for k in range(8)]
 
 
-def scripted(losses):
+def scripted(losses, scored=None):
     left = list(losses)
 
     def evaluator(model):
+        if scored is not None:
+            scored.append({name: p.detach().clone() for name, p in model.named_parameters() if p.requires_grad})
         return {"val_loss": left.pop(0)}, ["none", f"{len(left)}"]
 
     return evaluator
@@ -67,10 +69,10 @@ def settings(**kwargs):
     return SimpleNamespace(**({"steps": 10, "lr": 1e-2, "max_tokens": 20, "eval_interval": 3, "samples": 1, "seed": 0, "patience": 0} | kwargs))
 
 
-def run(path, losses, data="a", last=None, carried=None, **kwargs):
+def run(path, losses, data="a", last=None, carried=None, scored=None, **kwargs):
     model, trainable = tiny()
     path.mkdir(parents=True, exist_ok=True)
-    return fit(model, trainable, items(), VAL, scripted(losses), settings(**kwargs), path, rank=2, data=data, pad_id=0, last=last, carried=carried)
+    return fit(model, trainable, items(), VAL, scripted(losses, scored), settings(**kwargs), path, rank=2, data=data, pad_id=0, last=last, carried=carried)
 
 
 def stored(path):
@@ -147,13 +149,26 @@ def test_a_resume_on_other_data_continues_the_run_s_best_adapter_and_counts_its_
     capsys.readouterr()
     path, last = resumed(tmp_path / "first", rank=None, steps=15)
     assert not same(last["adapter"], adapter(tmp_path / "first")), "the last evaluation's adapter is not the best"
-    done = run(tmp_path / "second", [9.0, 9.5], data="b", last=last, carried=path.parent / "adapter.pt", steps=15, patience=1)
+    scored = []
+    done = run(tmp_path / "second", [9.0, 9.5], data="b", last=last, carried=path.parent / "adapter.pt", steps=15, patience=1, scored=scored)
+    assert same(scored[0], adapter(tmp_path / "first")), "its first evaluation scores the best adapter on the new data"
     out = capsys.readouterr().out
     assert steps_of(out) == [9, 12]
     assert done["best_step"] == 9 and done["stopped_early"]
     assert "Stopped early at step 12 of 15" in out and "reached at step 9" in out
     assert same(adapter(tmp_path / "second"), adapter(tmp_path / "first")), "it starts from the run's best adapter and keeps it while it does no better"
     assert stored(tmp_path / "second")["data"] == "b"
+
+
+def test_a_run_resumed_into_its_own_folder_on_the_same_data_carries_on_there(tmp_path, monkeypatch, capsys):
+    put_back = cut_at(monkeypatch, 3)
+    with pytest.raises(SystemExit, match="deadline"):
+        run(tmp_path / "run", [3.0, 2.0])
+    put_back()
+    best = adapter(tmp_path / "run")
+    path, last = resumed(tmp_path / "run", rank=None, steps=10)
+    done = run(tmp_path / "run", [2.5, 2.6, 2.7], last=last, carried=path.parent / "adapter.pt")
+    assert done["step"] == 10 and same(adapter(tmp_path / "run"), best)
 
 
 def test_a_resume_on_other_data_with_no_best_adapter_beside_it_says_it_continues_the_last(tmp_path, capsys):
