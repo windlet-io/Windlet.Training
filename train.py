@@ -15,6 +15,7 @@ from optimiser import AdamW, clip_gradients
 from tokeniser import Tokeniser
 
 DEFAULT_DATA_PATH = Path.home() / "training-data" / "text" / "shakespeare.txt"
+DEFAULT_WEIGHT_DECAY = 0.01
 
 
 def load_data(file_path=DEFAULT_DATA_PATH):
@@ -97,7 +98,7 @@ def save_checkpoint(model, config, tokeniser, step, path):
     torch.save(obj, file_path)
 
 
-def save_last(directory, model, optimiser, config, tokeniser, *, next_step, evaluated, best_validation):
+def save_last(directory, model, optimiser, config, tokeniser, *, next_step, evaluated, best_validation, best_step=None, since_best=0, patience=0):
     torch.save(
         {
             "state": model.state_dict(),
@@ -106,6 +107,10 @@ def save_last(directory, model, optimiser, config, tokeniser, *, next_step, eval
             "next_step": next_step,
             "evaluated": evaluated,
             "best_validation": best_validation,
+            "best_step": best_step,
+            "since_best": since_best,
+            "patience": patience,
+            "weight_decay": optimiser.weight_decay,
             "optimiser": {"t": optimiser.t, "ms": optimiser.ms, "vs": optimiser.vs},
             "rng": {"cpu": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []},
         },
@@ -132,6 +137,19 @@ def resumed(resume, tokeniser, max_steps, device):
     return path, last
 
 
+def bounded(flag, kind, least, most):
+    def parse(text):
+        try:
+            value = kind(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{flag} is a {'whole number' if kind is int else 'number'} from {least} to {most}, not {text}")
+        if not least <= value <= most:
+            raise argparse.ArgumentTypeError(f"{flag} is from {least} to {most}, not {text}")
+        return value
+
+    return parse
+
+
 def train(
     max_steps=5000,
     batch_size=64,
@@ -143,7 +161,11 @@ def train(
     learning_rate=1e-3,
     warm_up_steps=100,
     resume=None,
+    dropout=None,
+    weight_decay=None,
+    patience=None,
 ):
+    """dropout, weight_decay and patience left out (None) are the run's own on a resume, and the model's 0.1, 0.01 and 0 (off) on a new run."""
     data_path = Path(input_data_path)
     training, validation, tokeniser = load_data(data_path)
     last = None
@@ -152,12 +174,20 @@ def train(
         config = ModelConfig(**last["config"])
     elif config is None:
         config = ModelConfig(vocab_size=tokeniser.vocab_size)
+    if dropout is not None:
+        config = dataclasses.replace(config, dropout=dropout)
+    if weight_decay is None:
+        weight_decay = last.get("weight_decay", DEFAULT_WEIGHT_DECAY) if last is not None else DEFAULT_WEIGHT_DECAY
+    if patience is None:
+        patience = last.get("patience", 0) if last is not None else 0
     directory = make_directory(output_dir)
     max_norm = 1.0
     model = GPT(config).to(device)
-    optimiser = AdamW(model.parameters())
+    optimiser = AdamW(model.parameters(), weight_decay=weight_decay)
     stats = []
     lowest_validation_average = float("inf")
+    best_step = None
+    since_best = 0
     first_step = 0
     skip_evaluation = False
     if last is not None:
@@ -171,6 +201,8 @@ def train(
         if best.exists():
             shutil.copyfile(best, directory / "checkpoint.pt")
             lowest_validation_average = last["best_validation"]
+            best_step = last.get("best_step")
+        since_best = last.get("since_best", 0)
         torch.set_rng_state(last["rng"]["cpu"].cpu())
         if torch.cuda.is_available():
             states = last["rng"]["cuda"][: torch.cuda.device_count()]
@@ -193,7 +225,11 @@ def train(
             )
             if validation_average < lowest_validation_average:
                 lowest_validation_average = validation_average
+                best_step = step
+                since_best = 0
                 save_checkpoint(model, config, tokeniser, step, directory)
+            else:
+                since_best += 1
             stats.append(
                 {
                     "step": step,
@@ -211,7 +247,16 @@ def train(
 
             # Windlet log
             print("windlet-training/1 " + json.dumps({"step": step, "loss": float(training_average), "val_loss": float(validation_average), "lr": float(lr), "sample": sample}), flush=True)
-            save_last(directory, model, optimiser, config, tokeniser, next_step=step, evaluated=True, best_validation=lowest_validation_average)
+            save_last(directory, model, optimiser, config, tokeniser, next_step=step, evaluated=True, best_validation=lowest_validation_average, best_step=best_step, since_best=since_best, patience=patience)
+            if patience and since_best >= patience:
+                print(
+                    f"Stopped early at step {step} of {max_steps}: the validation loss has not fallen below {lowest_validation_average:.3f}, "
+                    f"reached at step {best_step}, in {since_best} evaluations (patience {patience}). The checkpoint holds that step's weights; "
+                    "continue this run with a higher patience, or 0 to train to its last step.",
+                    flush=True,
+                )
+                log_losses(stats, directory)
+                return model, tokeniser
 
         x, y = get_batch(training, config.block_size, batch_size, device)
         logits = model(x)
@@ -221,7 +266,7 @@ def train(
         optimiser.learning_rate = lr
         optimiser.step()
         optimiser.zero_grad()
-    save_last(directory, model, optimiser, config, tokeniser, next_step=max_steps, evaluated=False, best_validation=lowest_validation_average)
+    save_last(directory, model, optimiser, config, tokeniser, next_step=max_steps, evaluated=False, best_validation=lowest_validation_average, best_step=best_step, since_best=since_best, patience=patience)
     log_losses(stats, directory)
     return model, tokeniser
 
@@ -234,5 +279,9 @@ if __name__ == "__main__":
     parser.add_argument("--learning-rate", default=1e-3, type=float)
     parser.add_argument("--warm-up-steps", default=100, type=int)
     parser.add_argument("--resume", default=None, type=str)
+    parser.add_argument("--dropout", default=None, type=bounded("--dropout", float, 0.0, 0.9), help="share of activations dropped while training, 0 to 0.9; left out, 0.1, or the run's own on a resume")
+    parser.add_argument("--weight-decay", default=None, type=bounded("--weight-decay", float, 0.0, 1.0), help="how hard weights are pulled toward zero at each step, 0 to 1; left out, 0.01, or the run's own on a resume")
+    parser.add_argument("--patience", default=None, type=bounded("--patience", int, 0, 1000), help="evaluations without a lower validation loss before the run ends itself, 0 for off; left out, 0, or the run's own on a resume")
     args = parser.parse_args()
-    train(input_data_path=args.input_data_path, output_dir=args.output_dir, max_steps=args.max_steps, learning_rate=args.learning_rate, warm_up_steps=args.warm_up_steps, resume=args.resume)
+    train(input_data_path=args.input_data_path, output_dir=args.output_dir, max_steps=args.max_steps, learning_rate=args.learning_rate, warm_up_steps=args.warm_up_steps, resume=args.resume,
+          dropout=args.dropout, weight_decay=args.weight_decay, patience=args.patience)

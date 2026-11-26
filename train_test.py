@@ -321,3 +321,105 @@ def test_a_resume_is_refused_in_plain_words_when_it_has_nothing_to_continue(tmp_
     other.write_text("abcdefghij " * 100)
     with pytest.raises(SystemExit, match="characters"):
         train(max_steps=8, device="cpu", output_dir=tmp_path / "out", resume=tmp_path / "first", input_data_path=other)
+
+
+def test_a_run_trains_with_todays_brakes_when_they_are_left_out(tmp_path):
+    torch.manual_seed(0)
+    train(config=small_config(), max_steps=2, eval_interval=1, device="cpu", output_dir=tmp_path)
+    last = torch.load(next(tmp_path.glob("*/last.pt")), weights_only=True)
+    assert (last["config"]["dropout"], last["weight_decay"], last["patience"]) == (0.1, 0.01, 0)
+
+
+def test_a_run_takes_the_dropout_and_weight_decay_it_is_given_and_a_resume_keeps_them(tmp_path):
+    torch.manual_seed(0)
+    model, _ = train(config=small_config(), max_steps=2, eval_interval=1, device="cpu", output_dir=tmp_path / "first", dropout=0.3, weight_decay=0.2, patience=4)
+    assert model.config.dropout == 0.3
+    first = torch.load(next((tmp_path / "first").glob("*/last.pt")), weights_only=True)
+    assert (first["config"]["dropout"], first["weight_decay"], first["patience"]) == (0.3, 0.2, 4)
+    train(max_steps=3, eval_interval=1, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
+    second = torch.load(next((tmp_path / "second").glob("*/last.pt")), weights_only=True)
+    assert (second["config"]["dropout"], second["weight_decay"], second["patience"]) == (0.3, 0.2, 4)
+    train(max_steps=4, eval_interval=1, device="cpu", output_dir=tmp_path / "third", resume=tmp_path / "second", dropout=0.0, weight_decay=0.0, patience=0)
+    third = torch.load(next((tmp_path / "third").glob("*/last.pt")), weights_only=True)
+    assert (third["config"]["dropout"], third["weight_decay"], third["patience"]) == (0.0, 0.0, 0), "given on a resume, they replace the run's"
+
+
+def validation_losses(monkeypatch, values):
+    """estimate_loss is called for validation, then training, at each evaluation: the validation ones come from values."""
+    import train as module
+
+    calls = iter(values)
+    count = {"n": 0}
+
+    def fake(model, data, config, batch_size, device, n_batches=20):
+        count["n"] += 1
+        return next(calls) if count["n"] % 2 == 1 else 1.0
+
+    monkeypatch.setattr(module, "estimate_loss", fake)
+
+
+def test_a_run_with_patience_ends_itself_when_its_validation_loss_stops_falling_and_says_so(tmp_path, monkeypatch, capsys):
+    torch.manual_seed(0)
+    validation_losses(monkeypatch, [3.0, 2.0, 2.5, 2.4, 1.0, 1.0])
+    train(config=small_config(), max_steps=6, eval_interval=1, device="cpu", output_dir=tmp_path, patience=2)
+    out = capsys.readouterr().out
+    assert [line["step"] for line in lines_of(out)] == [0, 1, 2, 3]
+    assert "Stopped early at step 3 of 6" in out and "reached at step 1" in out and "patience 2" in out
+    last = torch.load(next(tmp_path.glob("*/last.pt")), weights_only=True)
+    assert (last["next_step"], last["evaluated"], last["since_best"], last["best_step"]) == (3, True, 2, 1)
+    assert torch.load(next(tmp_path.glob("*/checkpoint.pt")), weights_only=True)["step"] == 1
+    assert len(json.loads(next(tmp_path.glob("*/losses.json")).read_text())) == 4
+
+
+def test_patience_off_trains_to_the_last_step_however_the_validation_loss_goes(tmp_path, monkeypatch, capsys):
+    torch.manual_seed(0)
+    validation_losses(monkeypatch, [1.0, 2.0, 3.0, 4.0])
+    train(config=small_config(), max_steps=4, eval_interval=1, device="cpu", output_dir=tmp_path)
+    assert [line["step"] for line in lines_of(capsys.readouterr().out)] == [0, 1, 2, 3]
+
+
+def test_a_run_cut_off_and_resumed_keeps_its_patience_count_and_ends_where_one_run_would(tmp_path, monkeypatch, capsys):
+    import train as module
+
+    losses = [3.0, 2.0, 2.5, 2.4, 2.6, 1.0, 1.0, 1.0]
+    torch.manual_seed(0)
+    validation_losses(monkeypatch, losses)
+    train(config=small_config(), max_steps=8, eval_interval=1, device="cpu", output_dir=tmp_path / "whole", patience=3)
+    assert [line["step"] for line in lines_of(capsys.readouterr().out)] == [0, 1, 2, 3, 4]
+
+    saved = module.save_last
+
+    def stopped_at_two(*args, **kwargs):
+        saved(*args, **kwargs)
+        if kwargs["next_step"] == 2:
+            raise SystemExit("deadline")
+
+    monkeypatch.setattr(module, "save_last", stopped_at_two)
+    torch.manual_seed(0)
+    validation_losses(monkeypatch, losses)
+    with pytest.raises(SystemExit, match="deadline"):
+        train(config=small_config(), max_steps=8, eval_interval=1, device="cpu", output_dir=tmp_path / "first", patience=3)
+    capsys.readouterr()
+    monkeypatch.setattr(module, "save_last", saved)
+
+    validation_losses(monkeypatch, losses[3:])
+    train(max_steps=8, eval_interval=1, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
+    out = capsys.readouterr().out
+    assert [line["step"] for line in lines_of(out)] == [3, 4]
+    assert "Stopped early at step 4 of 8" in out and "reached at step 1" in out
+
+
+@pytest.mark.parametrize("flag,kind,least,most,good,bad", [
+    ("--dropout", float, 0.0, 0.9, "0.2", "0.95"),
+    ("--weight-decay", float, 0.0, 1.0, "0.1", "-0.1"),
+    ("--patience", int, 0, 1000, "5", "2.5"),
+])
+def test_the_brakes_are_refused_in_plain_words_out_of_their_range(flag, kind, least, most, good, bad):
+    import argparse
+
+    from train import bounded
+
+    parse = bounded(flag, kind, least, most)
+    assert parse(good) == kind(good)
+    with pytest.raises(argparse.ArgumentTypeError, match=f"{flag} is"):
+        parse(bad)
