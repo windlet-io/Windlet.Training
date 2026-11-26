@@ -201,7 +201,7 @@ def train(
             shutil.copyfile(best, directory / "checkpoint.pt")
             lowest_validation_average = last["best_validation"]
             best_step = last["best_step"] if "best_step" in last else torch.load(best, map_location="cpu", weights_only=True)["step"]
-        since_best = last.get("since_best", 0)
+            since_best = last.get("since_best", 0)
         torch.set_rng_state(last["rng"]["cpu"].cpu())
         if torch.cuda.is_available():
             states = last["rng"]["cuda"][: torch.cuda.device_count()]

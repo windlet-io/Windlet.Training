@@ -485,3 +485,18 @@ def test_a_resume_of_a_last_point_from_before_these_settings_takes_the_trainers_
     assert f"reached at step {best_step}," in capsys.readouterr().out
     last = torch.load(next((tmp_path / "second").glob("*/last.pt")), weights_only=True)
     assert (last["weight_decay"], last["best_step"]) == (0.01, best_step)
+
+
+def test_a_run_that_ended_itself_resumed_without_its_checkpoint_counts_again_from_its_first_evaluation(tmp_path, monkeypatch, capsys):
+    torch.manual_seed(0)
+    validation_losses(monkeypatch, [3.0, 2.0, 2.5, 2.4])
+    train(config=small_config(), max_steps=8, eval_interval=1, device="cpu", output_dir=tmp_path / "first", patience=2)
+    next((tmp_path / "first").glob("*/checkpoint.pt")).unlink()
+    capsys.readouterr()
+
+    validation_losses(monkeypatch, [5.0, 6.0, 7.0])
+    train(max_steps=8, eval_interval=1, device="cpu", output_dir=tmp_path / "second", resume=tmp_path / "first")
+    out = capsys.readouterr().out
+    assert [line["step"] for line in lines_of(out)] == [4, 5, 6]
+    assert "Stopped early at step 6 of 8" in out and "reached at step 4" in out, "with no best beside it, its first evaluation is the best"
+    assert torch.load(next((tmp_path / "second").glob("*/checkpoint.pt")), weights_only=True)["step"] == 4
