@@ -58,7 +58,7 @@ def scripted(losses):
     left = list(losses)
 
     def evaluator(model):
-        return {"val_loss": left.pop(0)}, ["none", "3"]
+        return {"val_loss": left.pop(0)}, ["none", f"{len(left)}"]
 
     return evaluator
 
@@ -77,8 +77,20 @@ def stored(path):
     return torch.load(path / LAST, map_location="cpu", weights_only=True)
 
 
+def adapter(path):
+    return torch.load(path / "adapter.pt", map_location="cpu", weights_only=True)
+
+
+def same(one, other):
+    return set(one) == set(other) and all(torch.equal(one[name], other[name]) for name in one)
+
+
+def lines(out, key):
+    return [json.loads(line[len(module.METRICS):]) for line in out.splitlines() if line.startswith(module.METRICS) and key in line]
+
+
 def steps_of(out):
-    return [json.loads(line[len(module.METRICS):])["step"] for line in out.splitlines() if line.startswith(module.METRICS) and "val_loss" in line]
+    return [line["step"] for line in lines(out, "val_loss")]
 
 
 def cut_at(monkeypatch, at):
@@ -96,10 +108,10 @@ def cut_at(monkeypatch, at):
 LOSSES = [3.0, 2.0, 2.5, 1.5, 1.8]
 
 
-def test_a_run_cut_off_mid_epoch_and_resumed_on_the_same_data_ends_with_the_adapter_of_one_run(tmp_path, monkeypatch, capsys):
-    run(tmp_path / "whole", LOSSES)
-    assert steps_of(capsys.readouterr().out) == [0, 3, 6, 9, 10]
-    whole = stored(tmp_path / "whole")
+def test_a_run_cut_off_mid_epoch_and_resumed_on_the_same_data_ends_as_one_run_would(tmp_path, monkeypatch, capsys):
+    whole_run = run(tmp_path / "whole", LOSSES)
+    whole_out = capsys.readouterr().out
+    assert steps_of(whole_out) == [0, 3, 6, 9, 10]
 
     put_back = cut_at(monkeypatch, 6)
     with pytest.raises(SystemExit, match="deadline"):
@@ -108,12 +120,14 @@ def test_a_run_cut_off_mid_epoch_and_resumed_on_the_same_data_ends_with_the_adap
     capsys.readouterr()
     _, last = resumed(tmp_path / "first", rank=None, steps=10)
     done = run(tmp_path / "second", LOSSES[3:], last=last, carried=tmp_path / "first" / "adapter.pt")
+    out = capsys.readouterr().out
 
-    assert steps_of(capsys.readouterr().out) == [9, 10]
-    assert done["first_step"] == 6 and done["step"] == 10 and done["best_step"] == 9
-    second = stored(tmp_path / "second")
-    assert all(torch.equal(whole["adapter"][name], second["adapter"][name]) for name in whole["adapter"])
-    assert all(torch.equal(a, b) for a, b in zip(torch.load(tmp_path / "whole" / "adapter.pt").values(), torch.load(tmp_path / "second" / "adapter.pt").values()))
+    assert steps_of(out) == [9, 10]
+    assert (done["first_step"], done["step"], done["best_step"]) == (6, 10, 9)
+    assert same(stored(tmp_path / "whole")["adapter"], stored(tmp_path / "second")["adapter"])
+    assert same(adapter(tmp_path / "whole"), adapter(tmp_path / "second"))
+    assert done["before"] == whole_run["before"], "the answers before training are the run's first, not the resume's"
+    assert lines(out, '"loss"')[-1] == lines(whole_out, '"loss"')[-1], "the loss charted at step 10 averages the same steps as one run's"
 
 
 def test_a_resume_on_the_same_data_keeps_the_best_adapter_it_started_from_until_it_does_better(tmp_path, monkeypatch, capsys):
@@ -121,26 +135,34 @@ def test_a_resume_on_the_same_data_keeps_the_best_adapter_it_started_from_until_
     with pytest.raises(SystemExit, match="deadline"):
         run(tmp_path / "first", [3.0, 2.0])
     put_back()
-    best = torch.load(tmp_path / "first" / "adapter.pt")
     _, last = resumed(tmp_path / "first", rank=None, steps=10)
     run(tmp_path / "second", [2.5, 2.6, 2.7], last=last, carried=tmp_path / "first" / "adapter.pt")
-    kept = torch.load(tmp_path / "second" / "adapter.pt")
-    assert all(torch.equal(best[name], kept[name]) for name in best)
-    assert stored(tmp_path / "second")["best_step"] == 3
+    assert same(adapter(tmp_path / "first"), adapter(tmp_path / "second"))
+    assert stored(tmp_path / "second")["progress"]["best_step"] == 3
 
 
-def test_a_resume_on_other_data_evaluates_the_adapter_it_continues_and_counts_its_best_and_patience_from_there(tmp_path, capsys):
-    run(tmp_path / "first", LOSSES, steps=6)
+def test_a_resume_on_other_data_continues_the_run_s_best_adapter_and_counts_its_best_and_patience_from_an_evaluation_there(tmp_path, capsys):
+    first = run(tmp_path / "first", [3.0, 2.0, 2.5, 2.6], steps=9)
+    assert first["best_step"] == 3
     capsys.readouterr()
-    _, last = resumed(tmp_path / "first", rank=None, steps=12)
-    done = run(tmp_path / "second", [9.0, 9.5, 9.6], data="b", last=last, steps=12, eval_interval=3, patience=2)
+    path, last = resumed(tmp_path / "first", rank=None, steps=15)
+    assert not same(last["adapter"], adapter(tmp_path / "first")), "the last evaluation's adapter is not the best"
+    done = run(tmp_path / "second", [9.0, 9.5], data="b", last=last, carried=path.parent / "adapter.pt", steps=15, patience=1)
     out = capsys.readouterr().out
-    assert steps_of(out) == [6, 9, 12]
-    assert done["best_step"] == 6 and done["stopped_early"]
-    assert "Stopped early at step 12 of 12" in out and "reached at step 6" in out
-    continued = torch.load(tmp_path / "second" / "adapter.pt")
-    assert all(torch.equal(continued[name], last["adapter"][name]) for name in continued)
+    assert steps_of(out) == [9, 12]
+    assert done["best_step"] == 9 and done["stopped_early"]
+    assert "Stopped early at step 12 of 15" in out and "reached at step 9" in out
+    assert same(adapter(tmp_path / "second"), adapter(tmp_path / "first")), "it starts from the run's best adapter and keeps it while it does no better"
     assert stored(tmp_path / "second")["data"] == "b"
+
+
+def test_a_resume_on_other_data_with_no_best_adapter_beside_it_says_it_continues_the_last(tmp_path, capsys):
+    run(tmp_path / "first", LOSSES, steps=6)
+    (tmp_path / "first" / "adapter.pt").unlink()
+    path, last = resumed(tmp_path / "first", rank=None, steps=12)
+    capsys.readouterr()
+    run(tmp_path / "second", [1.0, 0.9, 0.8], data="b", last=last, carried=path.parent / "adapter.pt", steps=12)
+    assert "left no adapter.pt beside its adapter-last.pt, so this run continues the adapter of its last evaluation" in capsys.readouterr().out
 
 
 def test_a_run_with_patience_ends_itself_and_a_resume_at_the_same_patience_ends_before_another_step(tmp_path, capsys):
@@ -158,12 +180,18 @@ def test_a_run_with_patience_ends_itself_and_a_resume_at_the_same_patience_ends_
     assert steps_of(capsys.readouterr().out) == [12]
 
 
-def test_patience_off_trains_to_the_last_step_however_the_validation_loss_goes(tmp_path, capsys):
+def test_a_run_whose_patience_runs_out_at_its_last_step_finished_rather_than_stopped_early(tmp_path, capsys):
+    done = run(tmp_path / "run", [1.0, 0.5, 0.4, 0.45, 0.46], patience=2)
+    assert done["step"] == 10 and not done["stopped_early"]
+    assert "Stopped early" not in capsys.readouterr().out
+
+
+def test_patience_off_trains_to_the_last_step_however_the_validation_loss_goes_and_keeps_the_adapter_it_started_with(tmp_path, capsys):
+    model, _ = tiny()
+    untrained = {name: p.detach().clone() for name, p in model.named_parameters() if p.requires_grad}
     done = run(tmp_path / "run", [1.0, 2.0, 3.0, 4.0, 5.0], patience=0)
     assert done["step"] == 10 and not done["stopped_early"] and done["best_step"] == 0
-    assert not (tmp_path / "run" / "adapter.pt").exists()
-
-
+    assert same(adapter(tmp_path / "run"), untrained)
 def test_a_resume_is_refused_in_plain_words_when_it_has_nothing_it_can_continue(tmp_path):
     with pytest.raises(SystemExit, match=f"no {LAST} under"):
         resumed(tmp_path, rank=None, steps=10)

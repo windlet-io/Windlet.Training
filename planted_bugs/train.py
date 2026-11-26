@@ -7,6 +7,7 @@ import re
 import shutil
 import time
 from collections import defaultdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -167,7 +168,19 @@ def trainable_names(model):
     return [name for name, parameter in model.named_parameters() if parameter.requires_grad]
 
 
-def save_last(output, model, optimiser, *, rank, data, next_step, result, said, best_validation, best_step, since_best, patience, epoch_state, batch):
+@dataclass
+class Progress:
+    best: float
+    best_step: int
+    since_best: int = 0
+    before: list = field(default_factory=list)
+    epoch_state: tuple | None = None
+    batch: int = 0
+    loss_sum: float = 0.0
+    tokens: int = 0
+
+
+def save_last(output, model, optimiser, progress, *, rank, data, next_step, result, said, patience):
     names = trainable_names(model)
     parameters = dict(model.named_parameters())
     torch.save(
@@ -180,12 +193,8 @@ def save_last(output, model, optimiser, *, rank, data, next_step, result, said, 
             "next_step": next_step,
             "result": result,
             "said": said,
-            "best_validation": best_validation,
-            "best_step": best_step,
-            "since_best": since_best,
             "patience": patience,
-            "epoch_state": epoch_state,
-            "batch": batch,
+            "progress": asdict(progress),
             "rng": {"cpu": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []},
         },
         Path(output) / f"{LAST}.tmp",
@@ -213,16 +222,19 @@ def resumed(resume, *, rank, steps):
     return path, last
 
 
-def restore(model, optimiser, last):
+def restore_adapter(model, adapter):
     names = trainable_names(model)
-    if set(names) != set(last["adapter"]):
+    if set(names) != set(adapter):
         raise SystemExit("--resume: the run's adapter does not fit this model: continue it on the model it was trained on")
     parameters = dict(model.named_parameters())
     with torch.no_grad():
         for name in names:
-            parameters[name].copy_(last["adapter"][name])
+            parameters[name].copy_(adapter[name])
+
+
+def restore_state(model, optimiser, last):
     optimiser.t = last["optimiser"]["t"]
-    for name, m, v in zip(names, optimiser.ms, optimiser.vs):
+    for name, m, v in zip(trainable_names(model), optimiser.ms, optimiser.vs):
         m.copy_(last["optimiser"]["ms"][name])
         v.copy_(last["optimiser"]["vs"][name])
     torch.set_rng_state(last["rng"]["cpu"].cpu())
@@ -232,37 +244,41 @@ def restore(model, optimiser, last):
             torch.cuda.set_rng_state_all([state.cpu() for state in states])
 
 
+def best_adapter(last, carried):
+    if carried is not None and carried.exists():
+        return torch.load(carried, map_location="cpu", weights_only=True)
+    print(f"--resume: the run left no adapter.pt beside its {LAST}, so this run continues the adapter of its last evaluation", flush=True)
+    return last["adapter"]
+
+
 def fit(model, trainable, encoded, val, evaluator, args, output, *, rank, data, pad_id, last=None, carried=None):
-    """Trains the adapter to args.steps from a new run, or from a run's last state: on the same data it carries on as one uninterrupted run would, and on other data it starts its best and patience over from an evaluation of the adapter it continues."""
+    """Trains the adapter to args.steps from a new run or from a run's last state. On the same data it carries on as one uninterrupted run would; on other data it takes the run's best adapter with a new optimiser, and counts its best and patience from an evaluation on that data."""
     patience = args.patience if args.patience is not None else (last["patience"] if last is not None else 0)
     optimiser = AdamW(trainable, weight_decay=0.0)
     eval_interval = args.eval_interval or max(10, args.steps // 10)
     samples = pick_samples(val, args.samples)
     rng = random.Random(args.seed)
-    if last is not None:
-        restore(model, optimiser, last)
     step = first_step = last["next_step"] if last is not None else 0
     if last is not None and last["data"] == data:
+        restore_adapter(model, last["adapter"])
+        restore_state(model, optimiser, last)
+        progress = Progress(**last["progress"])
         result, said = last["result"], last["said"]
-        best, best_step, since_best = last["best_validation"], last["best_step"], last["since_best"]
-        epoch_state, skip = last["epoch_state"], last["batch"]
         if carried is not None and carried.exists():
             shutil.copyfile(carried, Path(output) / "adapter.pt")
     else:
+        if last is not None:
+            restore_adapter(model, best_adapter(last, carried))
         result, said = evaluator(model)
         metrics(step, result)
-        best, best_step, since_best = result["val_loss"], step, 0
-        epoch_state, skip = rng.getstate(), 0
-        if last is not None:
-            save_lora_adapter(model, output)
-        save_last(output, model, optimiser, rank=rank, data=data, next_step=step, result=result, said=said, best_validation=best, best_step=best_step, since_best=since_best, patience=patience, epoch_state=epoch_state, batch=skip)
-    before = {i: said[i] for i in samples}
-    stopped = bool(patience) and since_best >= patience
-    loss_sum = tokens = 0
+        progress = Progress(best=result["val_loss"], best_step=step, before=said, epoch_state=rng.getstate())
+        save_lora_adapter(model, output)
+        save_last(output, model, optimiser, progress, rank=rank, data=data, next_step=step, result=result, said=said, patience=patience)
+    stopped = bool(patience) and progress.since_best >= patience
     while step < args.steps and not stopped:
-        rng.setstate(epoch_state)
+        rng.setstate(progress.epoch_state)
         batches = make_batches(encoded, args.max_tokens, rng)
-        for index in range(skip, len(batches)):
+        for index in range(progress.batch, len(batches)):
             lr = get_learning_rate(step, warm_up_steps=min(20, args.steps // 5 + 1), max_steps=args.steps, max_learning_rate=args.lr, min_learning_rate=args.lr / 10)
             logits, targets, _ = answer_logits(model, batches[index], pad_id)
             loss = F.cross_entropy(logits, targets, reduction="sum")
@@ -272,31 +288,33 @@ def fit(model, trainable, encoded, val, evaluator, args, output, *, rank, data, 
             optimiser.step()
             optimiser.zero_grad()
             step += 1
-            loss_sum += loss.item()
-            tokens += len(targets)
+            progress.loss_sum += loss.item()
+            progress.tokens += len(targets)
             if step % 10 == 0 or step == args.steps:
-                metrics(step, {"loss": loss_sum / tokens, "lr": lr})
-                loss_sum = tokens = 0
+                metrics(step, {"loss": progress.loss_sum / progress.tokens, "lr": lr})
+                progress.loss_sum, progress.tokens = 0.0, 0
             if step % eval_interval == 0 or step == args.steps:
                 result, said = evaluator(model)
                 metrics(step, result)
-                if result["val_loss"] < best:
-                    best, best_step, since_best = result["val_loss"], step, 0
+                if result["val_loss"] < progress.best:
+                    progress.best, progress.best_step, progress.since_best = result["val_loss"], step, 0
                     save_lora_adapter(model, output)
                 else:
-                    since_best += 1
-                save_last(output, model, optimiser, rank=rank, data=data, next_step=step, result=result, said=said, best_validation=best, best_step=best_step, since_best=since_best, patience=patience, epoch_state=epoch_state, batch=index + 1)
-                stopped = bool(patience) and since_best >= patience
+                    progress.since_best += 1
+                progress.batch = index + 1
+                save_last(output, model, optimiser, progress, rank=rank, data=data, next_step=step, result=result, said=said, patience=patience)
+                stopped = bool(patience) and progress.since_best >= patience and step < args.steps
             if stopped or step >= args.steps:
                 break
-        epoch_state, skip = rng.getstate(), 0
+        progress.epoch_state, progress.batch = rng.getstate(), 0
     if stopped:
         print(
-            f"Stopped early at step {step} of {args.steps}: the validation loss has not fallen below {best:.4f}, reached at step {best_step}, "
-            f"in {since_best} evaluations (patience {patience}). adapter.pt holds that step's adapter; continue this run with a higher patience, or 0 to train to its last step.",
+            f"Stopped early at step {step} of {args.steps}: the validation loss has not fallen below {progress.best:.4f}, reached at step {progress.best_step}, "
+            f"in {progress.since_best} evaluations (patience {patience}). adapter.pt holds that step's adapter; continue this run with a higher patience, or 0 to train to its last step.",
             flush=True,
         )
-    return {"step": step, "first_step": first_step, "best_step": best_step, "stopped_early": stopped, "result": result, "said": said, "before": before, "samples": samples}
+    before = {i: progress.before[i] for i in samples}
+    return {"step": step, "first_step": first_step, "best_step": progress.best_step, "stopped_early": stopped, "result": result, "said": said, "before": before, "samples": samples}
 
 
 def train(args):
