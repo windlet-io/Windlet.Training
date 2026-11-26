@@ -7,7 +7,7 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 
 import planted_bugs.train as module
 from planted_bugs.lora import apply_lora
-from planted_bugs.train import LAST, PROJECTIONS, auc, fit, named_line, parser, pick_samples, resumed
+from planted_bugs.train import LAST, PROJECTIONS, auc, fit, named_line, parser, pick_samples, rank_of, resumed
 
 
 def row(pair, repo, bug_line, mutation):
@@ -120,7 +120,7 @@ def test_a_run_cut_off_mid_epoch_and_resumed_on_the_same_data_ends_as_one_run_wo
         run(tmp_path / "first", LOSSES)
     put_back()
     capsys.readouterr()
-    _, last = resumed(tmp_path / "first", rank=None, steps=10)
+    _, last = resumed(tmp_path / "first", steps=10)
     done = run(tmp_path / "second", LOSSES[3:], last=last, carried=tmp_path / "first" / "adapter.pt")
     out = capsys.readouterr().out
 
@@ -137,7 +137,7 @@ def test_a_resume_on_the_same_data_keeps_the_best_adapter_it_started_from_until_
     with pytest.raises(SystemExit, match="deadline"):
         run(tmp_path / "first", [3.0, 2.0])
     put_back()
-    _, last = resumed(tmp_path / "first", rank=None, steps=10)
+    _, last = resumed(tmp_path / "first", steps=10)
     run(tmp_path / "second", [2.5, 2.6, 2.7], last=last, carried=tmp_path / "first" / "adapter.pt")
     assert same(adapter(tmp_path / "first"), adapter(tmp_path / "second"))
     assert stored(tmp_path / "second")["progress"]["best_step"] == 3
@@ -147,7 +147,7 @@ def test_a_resume_on_other_data_continues_the_run_s_best_adapter_and_counts_its_
     first = run(tmp_path / "first", [3.0, 2.0, 2.5, 2.6], steps=9)
     assert first["best_step"] == 3
     capsys.readouterr()
-    path, last = resumed(tmp_path / "first", rank=None, steps=15)
+    path, last = resumed(tmp_path / "first", steps=15)
     assert not same(last["adapter"], adapter(tmp_path / "first")), "the last evaluation's adapter is not the best"
     scored = []
     done = run(tmp_path / "second", [9.0, 9.5], data="b", last=last, carried=path.parent / "adapter.pt", steps=15, patience=1, scored=scored)
@@ -166,7 +166,7 @@ def test_a_run_resumed_into_its_own_folder_on_the_same_data_carries_on_there(tmp
         run(tmp_path / "run", [3.0, 2.0])
     put_back()
     best = adapter(tmp_path / "run")
-    path, last = resumed(tmp_path / "run", rank=None, steps=10)
+    path, last = resumed(tmp_path / "run", steps=10)
     done = run(tmp_path / "run", [2.5, 2.6, 2.7], last=last, carried=path.parent / "adapter.pt")
     assert done["step"] == 10 and same(adapter(tmp_path / "run"), best)
 
@@ -174,7 +174,7 @@ def test_a_run_resumed_into_its_own_folder_on_the_same_data_carries_on_there(tmp
 def test_a_resume_on_other_data_with_no_best_adapter_beside_it_says_it_continues_the_last(tmp_path, capsys):
     run(tmp_path / "first", LOSSES, steps=6)
     (tmp_path / "first" / "adapter.pt").unlink()
-    path, last = resumed(tmp_path / "first", rank=None, steps=12)
+    path, last = resumed(tmp_path / "first", steps=12)
     capsys.readouterr()
     run(tmp_path / "second", [1.0, 0.9, 0.8], data="b", last=last, carried=path.parent / "adapter.pt", steps=12)
     assert "left no adapter.pt beside its adapter-last.pt, so this run continues the adapter of its last evaluation" in capsys.readouterr().out
@@ -186,7 +186,7 @@ def test_a_run_with_patience_ends_itself_and_a_resume_at_the_same_patience_ends_
     assert done["stopped_early"] and done["step"] == 9 and steps_of(out) == [0, 3, 6, 9]
     assert "Stopped early at step 9 of 10" in out and "reached at step 3" in out
 
-    _, last = resumed(tmp_path / "first", rank=None, steps=12)
+    _, last = resumed(tmp_path / "first", steps=12)
     again = run(tmp_path / "again", [], last=last, steps=12, patience=None)
     assert again["stopped_early"] and again["step"] == 9 and steps_of(capsys.readouterr().out) == []
 
@@ -209,15 +209,40 @@ def test_patience_off_trains_to_the_last_step_however_the_validation_loss_goes_a
     assert same(adapter(tmp_path / "run"), untrained)
 def test_a_resume_is_refused_in_plain_words_when_it_has_nothing_it_can_continue(tmp_path):
     with pytest.raises(SystemExit, match=f"no {LAST} under"):
-        resumed(tmp_path, rank=None, steps=10)
+        resumed(tmp_path, steps=10)
     torch.save({"state": {}, "next_step": 5}, tmp_path / "last.pt")
     with pytest.raises(SystemExit, match="is not a planted-bugs run's"):
-        resumed(tmp_path / "last.pt", rank=None, steps=10)
+        resumed(tmp_path / "last.pt", steps=10)
     run(tmp_path / "run", LOSSES, steps=6)
-    with pytest.raises(SystemExit, match="rank 2, so --rank must be 2, or left out"):
-        resumed(tmp_path / "run", rank=16, steps=12)
     with pytest.raises(SystemExit, match="stopped at step 6, so --steps, the total, must be more than 6"):
-        resumed(tmp_path / "run", rank=2, steps=6)
+        resumed(tmp_path / "run", steps=6)
+
+
+def test_a_resume_keeps_the_run_s_rank_and_says_so_when_given_another(tmp_path, capsys):
+    run(tmp_path / "run", LOSSES, steps=6)
+    _, last = resumed(tmp_path / "run", steps=12)
+    capsys.readouterr()
+    assert rank_of(None, None) == 16 and rank_of(32, None) == 32
+    assert rank_of(None, last) == 2 and rank_of(2, last) == 2 and capsys.readouterr().out == ""
+    assert rank_of(16, last) == 2
+    assert "--rank 16 is for a new run: this run continues the adapter at its own rank, 2" in capsys.readouterr().out
+
+
+def test_a_run_that_finished_with_its_patience_spent_trains_on_to_an_evaluation_when_continued(tmp_path, capsys):
+    run(tmp_path / "run", [1.0, 0.5, 0.4, 0.45, 0.46], patience=2)
+    _, last = resumed(tmp_path / "run", steps=14)
+    capsys.readouterr()
+    done = run(tmp_path / "on", [0.47, 0.48], last=last, steps=14, patience=2)
+    out = capsys.readouterr().out
+    assert steps_of(out) == [12]
+    assert done["stopped_early"] and done["step"] == 12 and "Stopped early at step 12 of 14" in out
+
+
+def test_a_run_trained_without_patience_is_not_ended_at_once_when_continued_with_some(tmp_path, capsys):
+    run(tmp_path / "run", [1.0, 2.0, 3.0, 4.0, 5.0], patience=0)
+    _, last = resumed(tmp_path / "run", steps=14)
+    done = run(tmp_path / "on", [0.5, 0.6], last=last, steps=14, patience=3)
+    assert done["step"] == 14 and not done["stopped_early"] and done["best_step"] == 12
 
 
 @pytest.mark.parametrize("flag,good,bad", [("--rank", "16", "0"), ("--rank", "64", "65"), ("--patience", "5", "51"), ("--patience", "0", "2.5"), ("--eval-interval", "0", "-1"), ("--steps", "500", "0")])

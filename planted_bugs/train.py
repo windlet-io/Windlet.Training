@@ -178,6 +178,7 @@ class Progress:
     batch: int = 0
     loss_sum: float = 0.0
     tokens: int = 0
+    stopped: bool = False
 
 
 def save_last(output, model, optimiser, progress, *, rank, data, next_step, result, said, patience):
@@ -210,16 +211,22 @@ def find_last(resume):
     return found[-1]
 
 
-def resumed(resume, *, rank, steps):
+def resumed(resume, *, steps):
     path = find_last(resume)
     last = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(last, dict) or last.get("trainer") != TRAINER:
         raise SystemExit(f"--resume: {path} is not a planted-bugs run's: name the output of a run this trainer wrote")
-    if rank is not None and rank != last["rank"]:
-        raise SystemExit(f"--resume: the run's adapter has rank {last['rank']}, so --rank must be {last['rank']}, or left out")
     if steps <= last["next_step"]:
         raise SystemExit(f"--resume: the run stopped at step {last['next_step']}, so --steps, the total, must be more than {last['next_step']}")
     return path, last
+
+
+def rank_of(given, last):
+    if last is None:
+        return given or 16
+    if given is not None and given != last["rank"]:
+        print(f"--rank {given} is for a new run: this run continues the adapter at its own rank, {last['rank']}", flush=True)
+    return last["rank"]
 
 
 def restore_adapter(model, adapter):
@@ -263,6 +270,7 @@ def fit(model, trainable, encoded, val, evaluator, args, output, *, rank, data, 
         restore_adapter(model, last["adapter"])
         restore_state(model, optimiser, last)
         progress = Progress(**last["progress"])
+        progress.stopped = progress.stopped and patience == last["patience"]
         result, said = last["result"], last["said"]
         if carried is not None and carried.exists() and carried.resolve() != (Path(output) / "adapter.pt").resolve():
             shutil.copyfile(carried, Path(output) / "adapter.pt")
@@ -274,7 +282,7 @@ def fit(model, trainable, encoded, val, evaluator, args, output, *, rank, data, 
         progress = Progress(best=result["val_loss"], best_step=step, before=said, epoch_state=rng.getstate())
         save_lora_adapter(model, output)
         save_last(output, model, optimiser, progress, rank=rank, data=data, next_step=step, result=result, said=said, patience=patience)
-    stopped = bool(patience) and progress.since_best >= patience
+    stopped = progress.stopped
     while step < args.steps and not stopped:
         rng.setstate(progress.epoch_state)
         batches = make_batches(encoded, args.max_tokens, rng)
@@ -302,8 +310,8 @@ def fit(model, trainable, encoded, val, evaluator, args, output, *, rank, data, 
                 else:
                     progress.since_best += 1
                 progress.batch = index + 1
+                progress.stopped = stopped = bool(patience) and progress.since_best >= patience and step < args.steps
                 save_last(output, model, optimiser, progress, rank=rank, data=data, next_step=step, result=result, said=said, patience=patience)
-                stopped = bool(patience) and progress.since_best >= patience and step < args.steps
             if stopped or step >= args.steps:
                 break
         progress.epoch_state, progress.batch = rng.getstate(), 0
@@ -319,8 +327,8 @@ def fit(model, trainable, encoded, val, evaluator, args, output, *, rank, data, 
 
 def train(args):
     started = time.time()
-    last_path, last = resumed(args.resume, rank=args.rank, steps=args.steps) if args.resume else (None, None)
-    rank = last["rank"] if last is not None else (args.rank or 16)
+    last_path, last = resumed(args.resume, steps=args.steps) if args.resume else (None, None)
+    rank = rank_of(args.rank, last)
     torch.manual_seed(args.seed)
     tokeniser = AutoTokenizer.from_pretrained(args.model)
     pad_id = tokeniser.pad_token_id if tokeniser.pad_token_id is not None else tokeniser.eos_token_id
@@ -357,7 +365,7 @@ def parser():
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--steps", type=bounded("--steps", int, 1, 5000), default=50, help="the run's total steps, counted from the start of a run it continues")
     parser.add_argument("--lr", type=float, default=2e-4)
-    parser.add_argument("--rank", type=bounded("--rank", int, 1, 64), default=None, help="the adapter's rank, 1 to 64; left out, 16, or the run's own on a resume, which takes no other")
+    parser.add_argument("--rank", type=bounded("--rank", int, 1, 64), default=None, help="the adapter's rank for a new run, 1 to 64, 16 when left out; a resume keeps the run's own and says so when given another")
     parser.add_argument("--max-tokens", type=int, default=24576)
     parser.add_argument("--eval-interval", type=bounded("--eval-interval", int, 0, 5000), default=0, help="steps between evaluations; 0, a tenth of the run and at least 10")
     parser.add_argument("--patience", type=bounded("--patience", int, 0, 50), default=None, help="evaluations without a lower validation loss before the run ends itself, 0 for off; left out, 0, or the run's own on a resume")
