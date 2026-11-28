@@ -19,6 +19,7 @@ images=registry.windlet.io/playground
 docker buildx build --push -t "$images/gpt:$version" -t "$images/gpt:latest" .
 docker buildx build --push -f serve/Dockerfile -t "$images/gpt-serve:$version" -t "$images/gpt-serve:latest" .
 docker buildx build --push -f planted_bugs/Dockerfile -t "$images/planted-bugs:$version" -t "$images/planted-bugs:latest" .
+docker buildx build --push -f fine_tune/Dockerfile -t "$images/fine-tune:$version" -t "$images/fine-tune:latest" .
 git tag "v$version" 2>/dev/null || [ "$(git rev-parse "v$version^{}")" = "$(git rev-parse HEAD)" ] || { echo "local tag v$version is on another commit" >&2; exit 1; }
 pushed=
 for attempt in 1 2 3; do
@@ -29,6 +30,6 @@ for attempt in 1 2 3; do
     sleep 10
 done
 [ -n "$pushed" ] || { echo "images are pushed but the git push failed; run: git push origin HEAD v$version" >&2; exit 1; }
-for name in gpt gpt-serve planted-bugs; do
+for name in gpt gpt-serve planted-bugs fine-tune; do
     echo "$images/$name:$version"
 done
