@@ -30,7 +30,8 @@ class Refused(SystemExit):
 def read_examples(path, val_share=0.0, seed=0):
     """Reads a JSON Lines file of examples, each a chat {"messages": [{"role", "content"}, ...]} or a pair {"prompt", "completion"}, with an optional "split" of train or val, and refuses one that is not, naming its line. Examples with no split are shared out: val_share of them, picked by the seed, to val, the rest to train."""
     train, val, unsplit = [], [], []
-    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), start=1):
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8-sig").split("\n"), start=1):
+        line = line.removesuffix("\r")
         if not line.strip():
             continue
         try:
@@ -77,6 +78,11 @@ def example_fault(row):
             return f"has a message {k + 1} that is not {{\"role\": system, user or assistant, \"content\": text}}"
         if message["role"] == "system" and k > 0:
             return f"has a system message at {k + 1}: only the first message may be the system's"
+    turns = [m["role"] for m in messages if m["role"] != "system"]
+    if turns[0] != "user":
+        return "does not start with the person's message: after an optional system message, the user speaks first"
+    if any(a == b for a, b in zip(turns, turns[1:])):
+        return "has two messages of the same role in a row: the user and the assistant take turns"
     if messages[-1]["role"] != "assistant":
         return "does not end with the assistant's answer, the message it learns to write"
     if not messages[-1]["content"].strip():
@@ -149,7 +155,7 @@ def answer(model, tokeniser, rows, pad_id, max_tokens, max_new_tokens):
         width = max(len(ids) for ids, _ in batch)
         ids = torch.tensor([[pad_id] * (width - len(p)) + p for p, _ in batch], device=model.device)
         mask = torch.tensor([[0] * (width - len(p)) + [1] * len(p) for p, _ in batch], device=model.device)
-        out = model.generate(input_ids=ids, attention_mask=mask, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=pad_id)
+        out = model.generate(input_ids=ids, attention_mask=mask, max_new_tokens=max_new_tokens, do_sample=False, repetition_penalty=1.0, pad_token_id=pad_id)
         for k, (_, i) in enumerate(batch):
             said[i] = tokeniser.decode(out[k, width:], skip_special_tokens=True).strip()
     return [said[i] for i in range(len(rows))]

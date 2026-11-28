@@ -44,8 +44,10 @@ def write(path, rows):
         (json.dumps({"messages": [{"role": "user", "content": "hi"}], "split": "train"}), "line 2 has no messages list"),
         (json.dumps({"messages": [{"role": "user", "content": "hi"}, {"role": "bot", "content": "yo"}], "split": "val"}), "line 2 has a message 2 that is not"),
         (json.dumps({"messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": "be brief"}, {"role": "assistant", "content": "yo"}], "split": "val"}), "line 2 has a system message at 2"),
-        (json.dumps({"messages": [{"role": "assistant", "content": "yo"}, {"role": "user", "content": "hi"}], "split": "val"}), "line 2 does not end with the assistant's answer"),
+        (json.dumps({"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}, {"role": "user", "content": "bye"}], "split": "val"}), "line 2 does not end with the assistant's answer"),
         (json.dumps(chat("hi", "  ", split="val")), "line 2 ends with an empty answer"),
+        (json.dumps({"messages": [{"role": "assistant", "content": "hello"}, {"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}), "line 2 does not start with the person's message"),
+        (json.dumps({"messages": [{"role": "user", "content": "hi"}, {"role": "user", "content": "again"}, {"role": "assistant", "content": "yo"}]}), "line 2 has two messages of the same role in a row"),
     ],
 )
 def test_an_example_that_is_not_a_chat_with_a_split_is_refused_naming_its_line(tmp_path, row, said):
@@ -65,6 +67,15 @@ def test_examples_are_split_by_their_own_split_and_blank_lines_are_skipped(tmp_p
 def test_a_file_with_only_one_split_is_refused_in_plain_words(tmp_path, split, said):
     with pytest.raises(Refused, match=said):
         read_examples(write(tmp_path / "examples.jsonl", [chat("a", "b", split=split)]))
+
+
+def test_a_file_saved_with_a_byte_order_mark_and_text_holding_line_separators_is_read_line_by_line(tmp_path):
+    path = tmp_path / "examples.jsonl"
+    rows = [chat("a\u2028b", "c\u0085d"), chat("e", "f\u2029g", split="val")]
+    path.write_bytes(b"\xef\xbb\xbf" + "\r\n".join(json.dumps(r, ensure_ascii=False) for r in rows).encode("utf-8"))
+    train_rows, val_rows = read_examples(path)
+    assert [r["line"] for r in train_rows] == [1] and [r["line"] for r in val_rows] == [2]
+    assert train_rows[0]["messages"][0]["content"] == "a\u2028b"
 
 
 def test_a_prompt_and_completion_pair_is_read_as_the_person_s_message_and_the_assistant_s_answer(tmp_path):
