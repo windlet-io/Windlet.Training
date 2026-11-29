@@ -45,6 +45,8 @@ docker buildx build -f fine_tune/Dockerfile -t registry.windlet.io/playground/fi
 
 Without a GPU it runs on the CPU in float32, slowly: 6 steps of Qwen2.5-0.5B-Instruct on 40 examples took 7.6 minutes.
 
+On a card, measured on windlet.io on 2026-11-29 (image 0.5.0, an RTX 6000 Ada of 48 GB, bfloat16): the template's defaults on `meetings-v1.jsonl` (Qwen2.5-1.5B-Instruct, 200 steps, 16384 batch tokens, rank 16, 20 examples answered at each of 11 evaluations) ran in 582 s, about 2.9 s a step with its evaluations, and peaked at 16.6 GB in tensors (`peak_gb` in `result.json`, PyTorch's `max_memory_allocated`), while the card's own readings showed up to 22.1 GB held (get-job-stats), 93% busy on average. `val_exact` went from 0.55 before its first step to 1.0 at step 20 and stayed there; its lowest validation loss, 0.00001, was at step 140, and `adapter.pt` is 74 MB.
+
 ## Settings
 
 - `--steps`: the run's total, 1 to 5000. Each step is one batch of about `--max-tokens` tokens, padding counted.
