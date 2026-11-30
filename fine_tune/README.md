@@ -41,7 +41,7 @@ Outside the image, `--model` is a folder or a Hugging Face name, and `--models-d
 ```
 uv run python -m fine_tune.example
 uv run python -m fine_tune.train --input-data-path fine_tune/data/meetings.jsonl --model Qwen/Qwen2.5-1.5B-Instruct --steps 100
-docker buildx build -f fine_tune/Dockerfile -t registry.windlet.io/playground/fine-tune:<version> --push .
+docker buildx build -f fine_tune/Dockerfile --target train -t registry.windlet.io/playground/fine-tune:<version> --push .
 ```
 
 Without a GPU it runs on the CPU in float32, slowly: 6 steps of Qwen2.5-0.5B-Instruct on 40 examples took 7.6 minutes.
@@ -84,7 +84,7 @@ docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v $PWD/runs/<run>:/input/run:
 ```
 
 - In the image the base model is the one of `models.json` whose name and revision `adapter.json` names; an adapter trained on another is refused, naming those it holds. Outside it, `--models-dir` is left out and the base model is read by its name.
-- `messages` as the run learned them: a system message first, when the request brings none and the run's examples shared one, the one in `adapter.json`; then the conversation, its oldest turns left out until it fits in `--max-prompt-tokens` (8192); a last message too long alone is answered 400.
+- `messages` as the run learned them: a system message first, when the request brings none and the run's examples shared one, the one in `adapter.json`; then the conversation, at most 200 messages, its oldest turns left out until it fits in `--max-prompt-tokens` (8192); a last message too long alone is answered 400.
 - `max_tokens` 1 to 2000, 500 when left out; `temperature` 0 to 2, 0 when left out, the greedy answer `val_exact` scores; `top_k` 40 when left out, read only when the temperature is above 0. No streaming.
 - Weights that do not fit what `adapter.json` says, or an `adapter.json` whose weights are not beside it, as when one is uploaded alone, are refused as it starts, saying why in its log.
 - It has no authentication and listens on `127.0.0.1` unless `--host` says otherwise; the image passes `--host 0.0.0.0`.

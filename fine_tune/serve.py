@@ -16,6 +16,7 @@ from serve.server import DEFAULT_NEW_TOKENS, DEFAULT_TOP_K, MAX_NEW_TOKENS, Requ
 
 DEFAULT_TEMPERATURE = 0.0
 ROLES = ("system", "user", "assistant")
+MESSAGES_MAX = 200
 
 
 class Refused(Exception):
@@ -78,6 +79,8 @@ def text_of(content):
 def conversation_of(messages, system):
     if not isinstance(messages, list) or not messages:
         raise RequestError("messages must be a non-empty list")
+    if len(messages) > MESSAGES_MAX:
+        raise RequestError(f"messages are at most {MESSAGES_MAX}: send the latest of the conversation")
     said = []
     for k, m in enumerate(messages):
         if not isinstance(m, dict) or m.get("role") not in ROLES:
@@ -87,7 +90,7 @@ def conversation_of(messages, system):
         said.append({"role": m["role"], "content": text_of(m.get("content"))})
     if said[-1]["role"] != "user" or not said[-1]["content"].strip():
         raise RequestError("the last message must be the user's, and say something")
-    if said[0]["role"] != "system" and system:
+    if said[0]["role"] != "system" and system is not None:
         said.insert(0, {"role": "system", "content": system})
     return said
 
@@ -110,15 +113,22 @@ class Model:
         said = conversation_of(messages, self.system)
         head = said[:1] if said[0]["role"] == "system" else []
         turns = said[len(head):]
-        while True:
-            ids = self.ids_of(head + turns)
-            if len(ids) <= self.max_prompt_tokens:
-                return ids
-            if len(turns) == 1:
-                raise RequestError(f"the last message is {len(ids)} tokens with what comes before it, more than the {self.max_prompt_tokens} this server reads: shorten it")
-            turns = turns[1:]
-            while turns[0]["role"] != "user":
-                turns = turns[1:]
+        starts = [k for k, m in enumerate(turns) if m["role"] == "user"]
+        ids = self.ids_of(head + turns)
+        if len(ids) <= self.max_prompt_tokens:
+            return ids
+        last = self.ids_of(head + turns[starts[-1]:])
+        if len(last) > self.max_prompt_tokens:
+            raise RequestError(f"the last message is {len(last)} tokens with what comes before it, more than the {self.max_prompt_tokens} this server reads: shorten it")
+        low, high, kept = 1, len(starts) - 1, last
+        while low < high:
+            middle = (low + high) // 2
+            tried = self.ids_of(head + turns[starts[middle]:])
+            if len(tried) <= self.max_prompt_tokens:
+                high, kept = middle, tried
+            else:
+                low = middle + 1
+        return kept
 
     def answer(self, body):
         tokens = {"max_tokens": body.get("max_completion_tokens", body.get("max_tokens"))}

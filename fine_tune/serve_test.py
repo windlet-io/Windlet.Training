@@ -74,6 +74,23 @@ def test_the_oldest_turns_are_left_out_until_the_conversation_fits_keeping_the_s
     assert "one" not in text and "ONE" not in text and "be brief" in text and text.index("system") < text.index("user\ntwo")
 
 
+def test_as_many_of_the_latest_turns_are_kept_as_fit(tmp_path):
+    model = served(tmp_path, system=None, most=60)
+    messages = []
+    for k in range(9):
+        messages += [{"role": "user", "content": f"q{k}"}, {"role": "assistant", "content": f"a{k}"}]
+    messages.append({"role": "user", "content": "last"})
+    kept = prompt_text(model, messages)
+    assert len(model.prompt_ids(messages)) <= 60 and kept.startswith("<|im_start|>user\nq") and "last" in kept
+    first = int(kept.split("user\nq", 1)[1].split("<", 1)[0])
+    assert len(model.ids_of(messages[2 * (first - 1):])) > 60, "one more turn would not have fit"
+
+
+def test_an_empty_system_message_the_run_learned_with_is_said_first_too(tmp_path):
+    model = served(tmp_path, system="")
+    assert prompt_text(model, [{"role": "user", "content": "hi"}]).startswith("<|im_start|>system\n<|im_end|>")
+
+
 def test_a_last_message_too_long_to_read_is_refused_in_plain_words(tmp_path):
     model = served(tmp_path, most=40)
     with pytest.raises(RequestError, match="more than the 40 this server reads: shorten it"):
@@ -88,6 +105,7 @@ def test_a_last_message_too_long_to_read_is_refused_in_plain_words(tmp_path):
         ([{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}, {"role": "user", "content": "hi"}], "a system message may only come first"),
         ([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}], "the last message must be the user's"),
         ([{"role": "user", "content": 3}], "a message's content must be a string"),
+        ([{"role": "user", "content": "hi"}] * 201, "messages are at most 200"),
     ],
 )
 def test_a_conversation_the_server_cannot_read_is_refused_saying_why(tmp_path, messages, said):

@@ -10,7 +10,7 @@ The images Windlet's Playground offers as its examples, taken from couch with on
 | `fine-tune` (`fine_tune/Dockerfile`) | `fine_tune/train.py`: LoRA fine-tune of a small open chat model, one of three Qwen2.5 it holds, on a person's own examples in JSON Lines, see `fine_tune/README.md` | Fine-tune a small model on your own examples |
 | `adapter-serve` (`fine_tune/Dockerfile`, target `serve`) | `fine_tune/serve.py`: loads a LoRA adapter that `fine-tune` or `planted-bugs` trained, by the `adapter.json` beside it, on its base model and answers OpenAI-shaped chat completions, see `fine_tune/README.md` | Models, to talk to a fine-tuned model |
 
-The four share `model.py`, `tokeniser.py`, `generate.py`, `optimiser.py` and `train.py`. The server reads the checkpoint `train.py` writes, so both are released under one version.
+The five share `model.py`, `tokeniser.py`, `generate.py`, `optimiser.py` and `train.py`, and the LoRA of `planted_bugs/lora.py`; `gpt-serve` reads the checkpoint `train.py` writes, and `adapter-serve` the adapter `planted-bugs` and `fine-tune` write, answering through `serve/server.py`'s HTTP handler, so all are released under one version.
 
 ```
 uv sync
@@ -34,4 +34,4 @@ A run that ends itself prints `Stopped early at step …`, with the step of its 
 
 ## Release
 
-Bump `VERSION`, commit, then `scripts/release.sh`: it builds and pushes the four images to Windlet's registry, `registry.windlet.io/playground/<image>:<version>`, and tags the commit `v<version>`. Only an administrator pushes there: first `docker login registry.windlet.io --username platform-001 --password-stdin`, your agent's admin key piped in from where it is saved. Windlet's `stacks.json` then pins each image by the digest the push prints. The registry deletes untagged images every Sunday, so each release keeps its own version tag.
+Bump `VERSION`, commit, then `scripts/release.sh`: it builds and pushes the five images to Windlet's registry, `registry.windlet.io/playground/<image>:<version>`, and tags the commit `v<version>`. Only an administrator pushes there: first `docker login registry.windlet.io --username platform-001 --password-stdin`, your agent's admin key piped in from where it is saved. Windlet's `stacks.json` then pins each image by the digest the push prints. The registry deletes untagged images every Sunday, so each release keeps its own version tag.
