@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from optimiser import AdamW, clip_gradients
-from planted_bugs.lora import apply_lora, save_lora_adapter
+from planted_bugs.lora import apply_lora, save_adapter_spec, save_lora_adapter
 from train import bounded, get_learning_rate
 
 MODEL = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
@@ -352,6 +352,7 @@ def train(args):
     said, before = done["said"], done["before"]
     rows = [{"repo": val[i]["repo"], "path": val[i]["path"], "licence": val[i]["licence"], "code": val[i]["code"], "bug_line": val[i]["bug_line"], "mutation": val[i]["mutation"], "before": before[i], "after": said[i]} for i in done["samples"]]
     (output / "samples.json").write_text(json.dumps(rows, indent=2))
+    save_adapter_spec(output, base_model=os.environ.get("BASE_MODEL", args.model), rank=rank, alpha=2 * rank, projections=PROJECTIONS, system=SYSTEM)
     (output / "result.json").write_text(json.dumps({"model": args.model, "steps": done["step"], "first_step": done["first_step"], "best_step": done["best_step"], "stopped_early": done["stopped_early"], "lr": args.lr, "rank": rank, "seconds": round(time.time() - started), "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 1), **done["result"]}, indent=2))
     for row in rows:
         truth = row["bug_line"] or "none"

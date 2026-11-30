@@ -34,7 +34,7 @@ uv run python -m planted_bugs.train --steps 300
 docker buildx build -f planted_bugs/Dockerfile -t registry.windlet.io/playground/planted-bugs:<version> --push .
 ```
 
-In the image the data is `/input/planted-bugs.jsonl` and everything it keeps goes to `/output`: `adapter.pt` (the adapter of the lowest validation loss, from its first evaluation on), `adapter-last.pt`, `samples.json` (the answers before its first step and after its last) and `result.json` (its last scores, `steps`, `first_step` where it started, `best_step`, and `stopped_early` when patience ended it before its last step).
+In the image the data is `/input/planted-bugs.jsonl` and everything it keeps goes to `/output`: `adapter.pt` (the adapter of the lowest validation loss, from its first evaluation on), `adapter.json` (its base model by name and revision, from the image's `BASE_MODEL`, its rank, alpha and projections, and the system message it was trained with, what `adapter-serve` loads it by, `fine_tune/README.md`), `adapter-last.pt`, `samples.json` (the answers before its first step and after its last) and `result.json` (its last scores, `steps`, `first_step` where it started, `best_step`, and `stopped_early` when patience ended it before its last step).
 
 ## Settings, patience and resume (spec#370)
 

@@ -1,4 +1,4 @@
-FROM python:3.14-slim
+FROM python:3.14-slim AS base
 
 LABEL org.opencontainers.image.source=https://github.com/Amarcode-Studios/Windlet.Training
 
@@ -16,7 +16,8 @@ RUN /opt/venv/bin/python -c "import json; from huggingface_hub import snapshot_d
 
 COPY train.py model.py optimiser.py tokeniser.py generate.py ./
 COPY planted_bugs/__init__.py planted_bugs/lora.py ./planted_bugs/
-COPY fine_tune/__init__.py fine_tune/train.py ./fine_tune/
+COPY fine_tune/__init__.py fine_tune/train.py fine_tune/serve.py ./fine_tune/
+COPY serve/__init__.py serve/server.py ./serve/
 
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=True \
@@ -25,5 +26,11 @@ ENV PATH=/opt/venv/bin:$PATH \
     HOME=/tmp
 
 USER 65534:65534
+
+FROM base AS serve
+EXPOSE 8080
+ENTRYPOINT ["python", "-m", "fine_tune.serve", "--models-dir", "/opt/models", "--host", "0.0.0.0"]
+
+FROM base AS train
 ENTRYPOINT ["python", "-m", "fine_tune.train", "--models-dir", "/opt/models"]
 CMD ["--input-data-path", "/input/examples.jsonl", "--output-dir", "/output", "--model", "qwen2.5-1.5b-instruct", "--steps", "200"]

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import torch
@@ -41,3 +42,8 @@ def save_lora_adapter(model, path):
     adapter = {name: tensor for name, tensor in model.state_dict().items() if name.endswith((".A", ".B"))}
     torch.save(adapter, Path(path) / "adapter.pt")
 
+
+
+def save_adapter_spec(path, *, base_model, rank, alpha, projections, system=None):
+    spec = {"base_model": base_model, "rank": rank, "alpha": alpha, "projections": list(projections), "file": "adapter.pt", "system": system}
+    (Path(path) / "adapter.json").write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")

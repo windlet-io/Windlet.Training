@@ -34,8 +34,9 @@ Outside the image, `--model` is a folder or a Hugging Face name, and `--models-d
 |---|---|
 | `train.py` | reads and checks the examples, LoRA (rank 16, every projection) with `planted_bugs/lora.py`, evaluates before its first step and every tenth of the run, prints Windlet's `windlet-training/1` lines, keeps the adapter of the lowest validation loss, ends itself with patience |
 | `example.py` | writes `data/meetings.jsonl`, the Playground's example: 2,000 messages arranging a meeting to train on and 200 to score on, each answered with one line of JSON, the val ones with names and phrasings the training never sees |
+| `serve.py` | loads an adapter by its `adapter.json` on the base model it names and answers chat completions, below |
 | `models.json` | the base models the image holds, each by its Hugging Face name and revision |
-| `Dockerfile` | the image the Playground runs, with the base models baked in |
+| `Dockerfile` | the two images the Playground runs, the same layers with the base models baked in: target `train`, `fine-tune`, and target `serve`, `adapter-serve` |
 
 ```
 uv run python -m fine_tune.example
@@ -67,8 +68,23 @@ On a card, measured on windlet.io on 2026-11-29 (image 0.5.0, an RTX 6000 Ada of
 
 In the image the examples are `/input/examples.jsonl` and everything it keeps goes to `/output`:
 - `adapter.pt`: the adapter of the lowest validation loss, from the evaluation before its first step on.
-- `adapter.json`: the base model and its revision, the rank, alpha and the projections the adapter corrects, what a server needs to load it.
+- `adapter.json`: the base model and its revision, the rank, alpha and the projections the adapter corrects, and `system`, the system message every training example started with, or null when they did not share one: what a server needs to load it.
 - `samples.json`: for the first `--samples` answered val examples (6), the conversation, the answer wanted, and the model's answer before its first step and after its last.
 - `result.json`: its last scores, `steps`, `best_step`, `best_val_loss` and `stopped_early`.
 
 A run is not continued from an earlier one yet: each order starts from the base model.
+
+## Talk to it
+
+`serve.py`, the `adapter-serve` image, loads a run's adapter and answers `POST /v1/chat/completions` in OpenAI's shape, Windlet's image contract 1.0, so the Playground's Models tab, or any OpenAI client, talks to it. It loads any adapter whose `adapter.json` is beside its weights: this template's and `planted-bugs`'.
+
+```
+uv run python -m fine_tune.serve --adapter runs/<run>/adapter.json --port 8080
+docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v $PWD/runs/<run>:/input/run:ro registry.windlet.io/playground/adapter-serve:<version> --adapter /input/run/adapter.json
+```
+
+- In the image the base model is the one of `models.json` whose name and revision `adapter.json` names; an adapter trained on another is refused, naming those it holds. Outside it, `--models-dir` is left out and the base model is read by its name.
+- `messages` as the run learned them: a system message first, when the request brings none and the run's examples shared one, the one in `adapter.json`; then the conversation, its oldest turns left out until it fits in `--max-prompt-tokens` (8192); a last message too long alone is answered 400.
+- `max_tokens` 1 to 2000, 500 when left out; `temperature` 0 to 2, 0 when left out, the greedy answer `val_exact` scores; `top_k` 40 when left out, read only when the temperature is above 0. No streaming.
+- Weights that do not fit what `adapter.json` says, or an `adapter.json` whose weights are not beside it, as when one is uploaded alone, are refused as it starts, saying why in its log.
+- It has no authentication and listens on `127.0.0.1` unless `--host` says otherwise; the image passes `--host 0.0.0.0`.

@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from optimiser import AdamW, clip_gradients
-from planted_bugs.lora import apply_lora, save_lora_adapter
+from planted_bugs.lora import apply_lora, save_adapter_spec, save_lora_adapter
 from train import bounded, get_learning_rate
 
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
@@ -53,6 +53,12 @@ def read_examples(path, val_share=0.0, seed=0):
     if not val:
         raise Refused('no example is kept back to score on: mark some "split": "val", or leave split out and set a Validation share, so the run can show whether it learned the task or only its examples')
     return train, val
+
+
+def shared_system(rows):
+    """The system message every training example starts with, when they all start with the same one, so a server answers with it as the run learned; else None."""
+    first = {r["messages"][0]["content"] if r["messages"][0]["role"] == "system" else None for r in rows}
+    return first.pop() if len(first) == 1 else None
 
 
 def messages_of(row):
@@ -289,7 +295,7 @@ def train(args):
     samples = [{"line": answered[i]["line"], "messages": answered[i]["messages"][:-1], "answer": answered[i]["messages"][-1]["content"], "before": done.before[i], "after": done.said[i]} for i in shown]
     (output / "samples.json").write_text(json.dumps(samples, indent=2, ensure_ascii=False), encoding="utf-8")
     peak = round(torch.cuda.max_memory_allocated() / 1e9, 1) if device == "cuda" else None
-    (output / "adapter.json").write_text(json.dumps({"base_model": model_name, "rank": args.rank, "alpha": 2 * args.rank, "projections": list(PROJECTIONS), "file": "adapter.pt"}, indent=2))
+    save_adapter_spec(output, base_model=model_name, rank=args.rank, alpha=2 * args.rank, projections=PROJECTIONS, system=shared_system(train_rows))
     (output / "result.json").write_text(json.dumps({"model": model_name, "steps": done.step, "best_step": done.best_step, "best_val_loss": round(done.best, 5), "stopped_early": done.stopped_early, "lr": args.lr, "rank": args.rank, "seconds": round(time.time() - started), "peak_gb": peak, **done.result}, indent=2))
     for sample in samples:
         print(f"\nline {sample['line']}: answer {sample['answer']!r}\n  before {sample['before']!r}\n  after  {sample['after']!r}")

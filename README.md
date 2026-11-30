@@ -8,6 +8,7 @@ The images Windlet's Playground offers as its examples, taken from couch with on
 | `gpt-serve` (`serve/Dockerfile`) | `serve/server.py`: loads that checkpoint and answers OpenAI-shaped chat completions, see `serve/README.md` | Models, to talk to a trained checkpoint |
 | `planted-bugs` (`planted_bugs/Dockerfile`) | `planted_bugs/train.py`: LoRA fine-tune of Qwen2.5-Coder-1.5B-Instruct to name a planted bug's line, see `planted_bugs/README.md` | Fine-tune a model to find a planted bug |
 | `fine-tune` (`fine_tune/Dockerfile`) | `fine_tune/train.py`: LoRA fine-tune of a small open chat model, one of three Qwen2.5 it holds, on a person's own examples in JSON Lines, see `fine_tune/README.md` | Fine-tune a small model on your own examples |
+| `adapter-serve` (`fine_tune/Dockerfile`, target `serve`) | `fine_tune/serve.py`: loads a LoRA adapter that `fine-tune` or `planted-bugs` trained, by the `adapter.json` beside it, on its base model and answers OpenAI-shaped chat completions, see `fine_tune/README.md` | Models, to talk to a fine-tuned model |
 
 The four share `model.py`, `tokeniser.py`, `generate.py`, `optimiser.py` and `train.py`. The server reads the checkpoint `train.py` writes, so both are released under one version.
 
