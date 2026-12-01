@@ -120,7 +120,7 @@ class Model:
         last = self.ids_of(head + turns[starts[-1]:])
         if len(last) > self.max_prompt_tokens:
             raise RequestError(f"the last message is {len(last)} tokens with what comes before it, more than the {self.max_prompt_tokens} this server reads: shorten it")
-        low, high, kept = 1, len(starts) - 1, last
+        low, high, kept = 0, len(starts) - 1, last
         while low < high:
             middle = (low + high) // 2
             tried = self.ids_of(head + turns[starts[middle]:])

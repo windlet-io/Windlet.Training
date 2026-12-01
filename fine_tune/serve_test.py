@@ -80,10 +80,18 @@ def test_as_many_of_the_latest_turns_are_kept_as_fit(tmp_path):
     for k in range(9):
         messages += [{"role": "user", "content": f"q{k}"}, {"role": "assistant", "content": f"a{k}"}]
     messages.append({"role": "user", "content": "last"})
+    assert len(model.ids_of(messages)) > 60, "the whole conversation does not fit"
     kept = prompt_text(model, messages)
     assert len(model.prompt_ids(messages)) <= 60 and kept.startswith("<|im_start|>user\nq") and "last" in kept
     first = int(kept.split("user\nq", 1)[1].split("<", 1)[0])
     assert len(model.ids_of(messages[2 * (first - 1):])) > 60, "one more turn would not have fit"
+
+
+def test_a_conversation_opening_with_the_assistant_drops_only_that_when_the_rest_fits(tmp_path):
+    model = served(tmp_path, system=None, most=60)
+    messages = [{"role": "assistant", "content": "x" * 80}, {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "last"}]
+    assert len(model.ids_of(messages)) > 60 and len(model.ids_of(messages[1:])) <= 60
+    assert prompt_text(model, messages).startswith("<|im_start|>user\nq<|im_end|>")
 
 
 def test_an_empty_system_message_the_run_learned_with_is_said_first_too(tmp_path):
