@@ -131,6 +131,19 @@ def test_a_run_cut_off_mid_epoch_and_resumed_on_the_same_data_ends_as_one_run_wo
     assert done["before"] == whole_run["before"], "the answers before training are the run's first, not the resume's"
     assert lines(out, '"loss"')[-1] == lines(whole_out, '"loss"')[-1], "the loss charted at step 10 averages the same steps as one run's"
 
+def test_a_resume_on_the_same_data_trains_in_training_mode_though_the_model_was_loaded_for_inference(tmp_path, monkeypatch):
+    run(tmp_path / "first", LOSSES[:3], steps=6)
+    _, last = resumed(tmp_path / "first", steps=10)
+    model, trainable = tiny()
+    model.eval()
+    modes, answer_logits = [], module.answer_logits
+    monkeypatch.setattr(module, "answer_logits", lambda m, batch, pad_id: (modes.append(m.training), answer_logits(m, batch, pad_id))[1])
+    (tmp_path / "second").mkdir()
+
+    fit(model, trainable, items(), VAL, scripted(LOSSES[3:]), settings(), tmp_path / "second", rank=2, data="a", pad_id=0, last=last, carried=tmp_path / "first" / "adapter.pt")
+
+    assert modes and all(modes), "from_pretrained leaves a model in eval mode, where gradient checkpointing is off and a long batch runs out of memory"
+
 
 def test_a_resume_on_the_same_data_keeps_the_best_adapter_it_started_from_until_it_does_better(tmp_path, monkeypatch, capsys):
     put_back = cut_at(monkeypatch, 3)

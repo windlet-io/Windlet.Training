@@ -284,6 +284,7 @@ def fit(model, trainable, encoded, val, evaluator, args, output, *, rank, data, 
         save_lora_adapter(model, output)
         save_last(output, model, optimiser, progress, rank=rank, data=data, next_step=step, result=result, said=said, patience=patience)
     stopped = progress.stopped
+    model.train()
     while step < args.steps and not stopped:
         rng.setstate(progress.epoch_state)
         batches = make_batches(encoded, args.max_tokens, rng)
