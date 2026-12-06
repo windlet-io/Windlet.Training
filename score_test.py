@@ -156,6 +156,13 @@ def test_a_model_that_knew_nearly_every_character_never_reads_as_knowing_all(tmp
     assert stored["coverage"] < 1
 
 
+def test_coverage_is_the_share_known_cut_to_five_places_never_below_it(tmp_path, capsys):
+    model = checkpoint(tmp_path, "ab")
+    (tmp_path / "eval.txt").write_text("a" * 29 + "z" * 71, encoding="utf-8")
+    assert main(["--model", str(model), "--eval-data-path", str(tmp_path / "eval.txt"), "--output-dir", str(tmp_path / "out")]) == 0
+    assert json.loads((tmp_path / "out" / "score.json").read_text())["coverage"] == 0.29
+
+
 @pytest.mark.parametrize("bad", ["0", "1.5", "-0.1", "nan", "half"])
 def test_held_out_is_refused_in_plain_words_out_of_its_range(bad, capsys):
     assert parser().parse_args(["--model", "m", "--eval-data-path", "e", "--held-out", "0.1"]).held_out == 0.1

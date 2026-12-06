@@ -128,7 +128,7 @@ def score(model_path, eval_data_path, held_out, device):
     unknown_bits = sum(8 * len(c.encode("utf-8")) for c in text if c not in known)
     total_bytes = len(text.encode("utf-8"))
     bits = known_bits(model, ids, tokeniser.vocab_size, device) + unknown_bits
-    return {"bits_per_byte": bits / total_bytes, "coverage": len(ids) / len(text), "characters": len(text), "bytes": total_bytes}
+    return {"bits_per_byte": bits / total_bytes, "coverage": len(ids) * 100000 // len(text) / 100000, "characters": len(text), "bytes": total_bytes}
 
 
 def main(argv=None):
@@ -140,7 +140,7 @@ def main(argv=None):
         print(refused, file=sys.stderr, flush=True)
         return 2
     bits_per_byte = round(result["bits_per_byte"], 5)
-    coverage = math.floor(result["coverage"] * 100000) / 100000
+    coverage = result["coverage"]
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     stored = {"model": args.model, "eval": args.eval_data_path, "held_out": args.held_out, "bits_per_byte": bits_per_byte, "coverage": coverage, "characters": result["characters"], "bytes": result["bytes"]}
