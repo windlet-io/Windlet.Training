@@ -22,6 +22,7 @@ docker buildx build --push -f planted_bugs/Dockerfile -t "$images/planted-bugs:$
 docker buildx build --push -f fine_tune/Dockerfile --target train -t "$images/fine-tune:$version" -t "$images/fine-tune:latest" .
 docker buildx build --push -f fine_tune/Dockerfile --target serve -t "$images/adapter-serve:$version" -t "$images/adapter-serve:latest" .
 docker buildx build --push -f score/Dockerfile -t "$images/score:$version" -t "$images/score:latest" .
+docker buildx build --push -f fine_tune/Dockerfile --target score -t "$images/adapter-score:$version" -t "$images/adapter-score:latest" .
 git tag "v$version" 2>/dev/null || [ "$(git rev-parse "v$version^{}")" = "$(git rev-parse HEAD)" ] || { echo "local tag v$version is on another commit" >&2; exit 1; }
 pushed=
 for attempt in 1 2 3; do
@@ -32,6 +33,6 @@ for attempt in 1 2 3; do
     sleep 10
 done
 [ -n "$pushed" ] || { echo "images are pushed but the git push failed; run: git push origin HEAD v$version" >&2; exit 1; }
-for name in gpt gpt-serve planted-bugs fine-tune adapter-serve score; do
+for name in gpt gpt-serve planted-bugs fine-tune adapter-serve score adapter-score; do
     echo "$images/$name:$version"
 done

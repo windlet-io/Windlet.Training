@@ -66,7 +66,7 @@ def load(path, device):
     except torch.OutOfMemoryError:
         raise
     except Exception:
-        raise Refused(f"--model {path} is not a model this scorer can read: it scores couch checkpoints (checkpoint.pt) only, for now.") from None
+        raise Refused(f"--model {path} is not a model this scorer can read: it scores couch checkpoints (checkpoint.pt); a fine-tuned adapter (adapter.json) is scored by adapter-score.") from None
 
 
 def read_text(path):
