@@ -60,11 +60,13 @@ def held_out_of(text, held_out):
 
 def load(path, device):
     if not Path(path).is_file():
-        raise Refused(f"There is no model file at {path}.")
+        raise Refused(f"--model names no file: there is nothing at {path}. Give the path of a checkpoint.pt under /input.")
     try:
         return load_model(path, device)
+    except torch.OutOfMemoryError:
+        raise
     except Exception:
-        raise Refused(f"{path} is not a model this scorer can read: it scores couch checkpoints (checkpoint.pt) only, for now.") from None
+        raise Refused(f"--model {path} is not a model this scorer can read: it scores couch checkpoints (checkpoint.pt) only, for now.") from None
 
 
 def read_text(path):
@@ -72,9 +74,9 @@ def read_text(path):
         with open(path, encoding="utf-8") as file:
             return file.read()
     except FileNotFoundError:
-        raise Refused(f"There is no text to score at {path}.") from None
+        raise Refused(f"--eval-data-path names no file: there is nothing at {path}. Give the path of a text under /input.") from None
     except UnicodeDecodeError:
-        raise Refused(f"{path} is not UTF-8 text, which is what the scorer reads.") from None
+        raise Refused(f"--eval-data-path {path} is not UTF-8 text, which is what the scorer reads: save it as UTF-8 and score again.") from None
 
 
 def windows(n, length, stride):
@@ -119,7 +121,7 @@ def known_bits(model, ids, vocab_size, device):
 def score(model_path, eval_data_path, held_out, device):
     text = held_out_of(read_text(eval_data_path), held_out)
     if not text:
-        raise Refused(f"The text to score is empty: the last {held_out} of {eval_data_path} holds no characters.")
+        raise Refused(f"The text to score is empty: the last {held_out} of {eval_data_path} holds no characters. Raise --held-out, or give a longer text with --eval-data-path.")
     model, tokeniser, _ = load(model_path, device)
     known = tokeniser.char_to_id_map
     ids = [known[c] for c in text if c in known]
@@ -138,7 +140,7 @@ def main(argv=None):
         print(refused, file=sys.stderr, flush=True)
         return 2
     bits_per_byte = round(result["bits_per_byte"], 5)
-    coverage = round(result["coverage"], 5)
+    coverage = math.floor(result["coverage"] * 100000) / 100000
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     stored = {"model": args.model, "eval": args.eval_data_path, "held_out": args.held_out, "bits_per_byte": bits_per_byte, "coverage": coverage, "characters": result["characters"], "bytes": result["bytes"]}

@@ -7,7 +7,7 @@ COPY pyproject.toml uv.lock .python-version ./
 RUN --mount=type=bind,from=ghcr.io/astral-sh/uv:0.11.14,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,target=/root/.cache/uv \
     UV_PROJECT_ENVIRONMENT=/opt/venv UV_LINK_MODE=copy \
-    uv sync --frozen --no-dev --no-install-project --no-install-package triton \
+    uv sync --frozen --only-group serve --no-install-project --no-install-package triton \
         --no-python-downloads --compile-bytecode
 
 COPY score.py model.py tokeniser.py generate.py ./

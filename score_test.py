@@ -139,6 +139,23 @@ def test_an_empty_text_to_score_is_refused_in_words(tmp_path, capsys):
     assert "empty" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("flag", ["--model", "--eval-data-path"])
+def test_a_missing_file_is_refused_naming_its_flag(tmp_path, capsys, flag):
+    files = {"--model": str(checkpoint(tmp_path, "ab")), "--eval-data-path": str(tmp_path / "eval.txt")}
+    (tmp_path / "eval.txt").write_text("ab", encoding="utf-8")
+    files[flag] = str(tmp_path / "missing")
+    assert main(["--model", files["--model"], "--eval-data-path", files["--eval-data-path"], "--output-dir", str(tmp_path / "out")]) == 2
+    assert f"{flag} names no file" in capsys.readouterr().err
+
+
+def test_a_model_that_knew_nearly_every_character_never_reads_as_knowing_all(tmp_path, capsys):
+    model = checkpoint(tmp_path, "ab")
+    (tmp_path / "eval.txt").write_text("ab" * 50000 + "z", encoding="utf-8")
+    assert main(["--model", str(model), "--eval-data-path", str(tmp_path / "eval.txt"), "--output-dir", str(tmp_path / "out")]) == 0
+    stored = json.loads((tmp_path / "out" / "score.json").read_text())
+    assert stored["coverage"] < 1
+
+
 @pytest.mark.parametrize("bad", ["0", "1.5", "-0.1", "nan", "half"])
 def test_held_out_is_refused_in_plain_words_out_of_its_range(bad, capsys):
     assert parser().parse_args(["--model", "m", "--eval-data-path", "e", "--held-out", "0.1"]).held_out == 0.1
