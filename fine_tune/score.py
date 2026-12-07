@@ -28,13 +28,23 @@ from planted_bugs.lora import apply_lora
 CONTEXT = 1024
 
 
+def tokens(text):
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"--context is a whole number of 1 or more, the most tokens a token is predicted from, not {text}")
+    return value
+
+
 def parser():
     parser = argparse.ArgumentParser(description="Scores a fine-tuned adapter on its base model on a text: bits per byte over a full pass of the share it holds out")
     parser.add_argument("--adapter", required=True, help="the run's adapter.json, with the weights it names beside it")
     parser.add_argument("--eval-data-path", required=True, help="the UTF-8 text to score it on")
     parser.add_argument("--held-out", default=1.0, type=couch.share, help="the share at the file's end to score, above 0 and at most 1; left out, 1, the whole file")
     parser.add_argument("--models-dir", default=None, help="a folder of base models and their models.json; left out, the base model is read by its name")
-    parser.add_argument("--context", default=CONTEXT, type=int, help="the most tokens a token is predicted from")
+    parser.add_argument("--context", default=CONTEXT, type=tokens, help="the most tokens a token is predicted from")
     parser.add_argument("--output-dir", default="/output", help="where score.json is written")
     return parser
 
@@ -50,7 +60,12 @@ def load(adapter, models_dir, device):
     tokeniser = AutoTokenizer.from_pretrained(source, revision=revision)
     model = AutoModelForCausalLM.from_pretrained(source, revision=revision, dtype=torch.bfloat16 if device.startswith("cuda") else torch.float32).to(device)
     apply_lora(model, spec["rank"], spec["alpha"], spec["projections"])
-    state = torch.load(weights, map_location=device, weights_only=True)
+    try:
+        state = torch.load(weights, map_location=device, weights_only=True)
+    except torch.OutOfMemoryError:
+        raise
+    except Exception:
+        raise couch.Refused(f"--adapter {adapter}: {weights.name} is not adapter weights this scorer can read: give the adapter.json of the run's own output, beside the {weights.name} it wrote.") from None
     wanted = {n for n in model.state_dict() if n.endswith((".A", ".B"))}
     if not isinstance(state, dict) or set(state) != wanted:
         raise couch.Refused(f"--adapter {adapter}: {weights.name} does not fit {spec['base_model']} with the projections it names.")

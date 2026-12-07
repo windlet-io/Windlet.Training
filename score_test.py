@@ -128,7 +128,7 @@ def test_a_model_it_cannot_read_is_refused_in_words(tmp_path, capsys, name, writ
     (tmp_path / "eval.txt").write_text("abc", encoding="utf-8")
     assert main(["--model", str(tmp_path / name), "--eval-data-path", str(tmp_path / "eval.txt"), "--output-dir", str(tmp_path / "out")]) == 2
     captured = capsys.readouterr()
-    assert "couch checkpoints (checkpoint.pt) only" in captured.err and captured.err.count("\n") == 1
+    assert "couch checkpoints (checkpoint.pt); a fine-tuned adapter (adapter.json) is scored by adapter-score" in captured.err and captured.err.count("\n") == 1
     assert captured.out == "" and not (tmp_path / "out").exists()
 
 

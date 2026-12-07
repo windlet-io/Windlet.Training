@@ -93,6 +93,21 @@ def test_it_refuses_in_words_what_is_not_an_adapter(tmp_path, capsys, given, sai
     assert not (tmp_path / "out" / "score.json").exists()
 
 
+def test_it_refuses_in_words_weights_that_are_not_a_torch_file(tmp_path, capsys):
+    adapter = trained(tmp_path)
+    (adapter.parent / "adapter.pt").write_bytes(b"not torch weights")
+    assert main(["--adapter", str(adapter), "--eval-data-path", str(text_file(tmp_path)), "--output-dir", str(tmp_path / "out")]) == 2
+    assert "adapter.pt is not adapter weights this scorer can read" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("context", ["0", "-5", "many"])
+def test_it_refuses_a_context_under_one_token(tmp_path, capsys, context):
+    with pytest.raises(SystemExit) as stopped:
+        main(["--adapter", "a.json", "--eval-data-path", "e.txt", "--context", context])
+    assert stopped.value.code == 2
+    assert "--context is a whole number of 1 or more" in capsys.readouterr().err
+
+
 def test_it_refuses_an_adapter_whose_base_model_the_image_does_not_hold(tmp_path, capsys):
     adapter = trained(tmp_path)
     models = tmp_path / "models"
