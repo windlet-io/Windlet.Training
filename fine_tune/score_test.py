@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import score as couch
-from fine_tune.score import load, main, score, token_bits
+from fine_tune.score import load, main, parser, score, token_bits
 from fine_tune.serve_test import trained
 
 TEXT = "To be, or not to be, that is the question:\nWhether 'tis nobler in the mind to suffer\n" * 3
@@ -98,6 +98,23 @@ def test_it_refuses_in_words_weights_that_are_not_a_torch_file(tmp_path, capsys)
     (adapter.parent / "adapter.pt").write_bytes(b"not torch weights")
     assert main(["--adapter", str(adapter), "--eval-data-path", str(text_file(tmp_path)), "--output-dir", str(tmp_path / "out")]) == 2
     assert "adapter.pt is not adapter weights this scorer can read" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raised", [MemoryError, torch.OutOfMemoryError])
+def test_running_out_of_memory_while_reading_the_weights_is_not_taken_for_a_bad_file(tmp_path, monkeypatch, raised):
+    adapter = trained(tmp_path)
+
+    def short_of_memory(*args, **kwargs):
+        raise raised("out of memory")
+
+    monkeypatch.setattr(torch, "load", short_of_memory)
+    with pytest.raises(raised):
+        main(["--adapter", str(adapter), "--eval-data-path", str(text_file(tmp_path)), "--output-dir", str(tmp_path / "out")])
+
+
+def test_a_context_of_one_token_or_more_is_taken_as_given():
+    assert parser().parse_args(["--adapter", "a.json", "--eval-data-path", "e.txt", "--context", "1"]).context == 1
+    assert parser().parse_args(["--adapter", "a.json", "--eval-data-path", "e.txt"]).context == 1024
 
 
 @pytest.mark.parametrize("context", ["0", "-5", "many"])

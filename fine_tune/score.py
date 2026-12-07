@@ -62,7 +62,7 @@ def load(adapter, models_dir, device):
     apply_lora(model, spec["rank"], spec["alpha"], spec["projections"])
     try:
         state = torch.load(weights, map_location=device, weights_only=True)
-    except torch.OutOfMemoryError:
+    except (torch.OutOfMemoryError, MemoryError):
         raise
     except Exception:
         raise couch.Refused(f"--adapter {adapter}: {weights.name} is not adapter weights this scorer can read: give the adapter.json of the run's own output, beside the {weights.name} it wrote.") from None
