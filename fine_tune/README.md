@@ -1,6 +1,6 @@
 # fine_tune: a small open model learns your own examples
 
-A LoRA fine-tune of a small open chat model on a JSON Lines file of a person's own examples, for the Windlet Playground's "Fine-tune a small model on your own examples" (behavioralstate/spec#377). `planted_bugs` learns one built-in task; this one learns whatever the examples show: a format to answer in, a classification, an extraction, a house style.
+A LoRA fine-tune of a small open chat model on a JSON Lines file of a person's own examples, for the Windlet Playground's "Fine-tune a small model on your own examples" (amarcode-studios/Windlet.Ui#238). `planted_bugs` learns one built-in task; this one learns whatever the examples show: a format to answer in, a classification, an extraction, a house style.
 
 ## Input
 
